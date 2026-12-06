@@ -102,6 +102,11 @@ The values are an enumeration, not a severity ordering.
        refit. Bookkeeping rather than a fit failure.
    * - ``9``
      - Converged, but the orbit is not physically possible. See the note below.
+   * - ``10``
+     - Abandoned: the fit did not finish within the per-object time budget
+       (``--per-object-budget``, or ``per_object_budget_s`` in ``orbitfit``). The
+       row has no orbit, no chi-square, and ``stage`` 0, because how far the fit got
+       is not known.
 
 Values of ``stage``
 ----------------------------------------------------------------------------------------
