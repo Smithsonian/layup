@@ -68,3 +68,17 @@ def test_config_flag_spellings(verb, monkeypatch):
     for spelling in ("--conf", "--config"):
         args = _parse(verb, [spelling, "cfg.ini"], monkeypatch)
         assert args.config == "cfg.ini", f"{verb} rejected {spelling}"
+
+
+def test_orbitfit_guess_flag_reaches_the_input_check(monkeypatch, tmp_path):
+    """-g used to crash in execute() on ``args.i`` (the IOD option's dest is
+    ``iod``). With a missing input file, execute() must now get as far as the
+    input check and exit there, not raise AttributeError."""
+    mod = importlib.import_module("layup_cmdline.orbitfit")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["layup-orbitfit", str(tmp_path / "missing.csv"), "ADES_csv", "-g", "guess.csv", "-o", str(tmp_path)],
+    )
+    with pytest.raises(SystemExit):
+        mod.main()
