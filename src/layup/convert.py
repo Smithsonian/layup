@@ -89,6 +89,25 @@ def _scale_degree_cov(arr, fmt, factor, mask=None):
             arr[f"cov_{i}_{j}"][sel] *= s[i] * s[j]
 
 
+def _radians_to_degrees(arr, fmt):
+    """Convert ``fmt``'s angle columns of ``arr`` from radians to degrees, in place.
+
+    Every angle is wrapped to [0, 360) except the mean anomaly of an orbit with
+    e >= 1. For a parabolic or hyperbolic orbit M is not periodic: it is signed
+    and unbounded, so wrapping it would describe a different orbit (issue #605).
+    Those rows keep their signed value in degrees. Elliptic rows (and rows whose
+    e is NaN) are wrapped as before.
+    """
+    for col in degree_columns.get(fmt, []):
+        deg = arr[col] * 180 / np.pi
+        wrapped = deg % 360
+        if col == "ma":
+            unbound = np.asarray(arr["e"]) >= 1
+            arr[col] = np.where(unbound, deg, wrapped)
+        else:
+            arr[col] = wrapped
+
+
 # Add this to MJD to convert to JD
 MJD_TO_JD = 2400000.5
 
@@ -237,7 +256,9 @@ def _parse_to_bcart_eq(data, gm_sun, gm_total, sun):
         else:
             a = np.asarray(data["a"][m], dtype=float)
             q = a * (1 - e)
-            tp = epoch_jd[m] - (np.asarray(data["ma"][m], dtype=float) * deg) * np.sqrt(a**3 / mu)
+            # Mean motion n = sqrt(mu / |a|^3): the abs keeps it real for hyperbolic
+            # rows (a < 0), whose M is the signed hyperbolic mean anomaly (issue #605).
+            tp = epoch_jd[m] - (np.asarray(data["ma"][m], dtype=float) * deg) * np.sqrt(np.abs(a) ** 3 / mu)
         inc = np.asarray(data["inc"][m], dtype=float) * deg
         node = np.asarray(data["node"][m], dtype=float) * deg
         argperi = np.asarray(data["argPeri"][m], dtype=float) * deg
@@ -448,8 +469,7 @@ def _apply_convert_vectorized(
             for j in range(6):
                 out[f"cov_{i}_{j}"][~convertible] = np.nan
 
-    for col in degree_columns.get(convert_to, []):
-        out[col] = (out[col] * 180 / np.pi) % 360
+    _radians_to_degrees(out, convert_to)
     if has_covariance and convert_to in degree_columns:
         _scale_degree_cov(out, convert_to, 180 / np.pi)
     return out
@@ -652,10 +672,9 @@ def _apply_convert_rowwise(
     # Convert the list of results to a numpy structured array
     output = np.squeeze(np.array(results)) if len(results) > 1 else results[0]
 
-    # The outputs of the sorcha orbit conversion utilities are always in radians, so convert to degrees for any such columns.
-    for col in degree_columns.get(convert_to, []):
-        # Convert from radians to degrees and wrap to [0, 360)
-        output[col] = (output[col] * 180 / np.pi) % 360
+    # The outputs of the sorcha orbit conversion utilities are always in radians, so
+    # convert to degrees for any such columns (wrapping all but a hyperbolic M).
+    _radians_to_degrees(output, convert_to)
 
     # The covariance is propagated in radians, so the rows/columns of any
     # element whose value was just converted to degrees must be scaled by

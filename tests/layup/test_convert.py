@@ -502,3 +502,57 @@ def test_convert_vectorized_matches_rowwise():
 
     bcom_elliptic = CSVDataReader(get_test_filepath("BCOM.csv")).read_rows()[:-1]
     check(attach_spd_cov(bcom_elliptic), ["KEP", "BCART_EQ", "BCART"], with_cov=True)
+
+
+def test_hyperbolic_mean_anomaly_keeps_its_sign():
+    """Issue #605: a hyperbolic M is signed and unbounded, so it must not be wrapped.
+
+    Builds heliocentric states for two inbound hyperbolic orbits (M < 0, one with
+    |M| > 360 deg), one outbound hyperbolic orbit, and one elliptic orbit. Converts
+    them to KEP and BKEP and checks that M keeps its sign and size for e > 1, that
+    the elliptic M is still wrapped to [0, 360), and that converting back to CART
+    recovers the original states.
+    """
+    from layup.orbit_maths import build_ephem_and_mus, to_rv
+    from layup.utilities.orbit_conversion import universal_keplerian
+
+    kep = CSVDataReader(get_test_filepath("KEP.csv")).read_rows()
+    cart = convert(kep[:4], "CART", num_workers=1)
+    states = [
+        (5.0, 0.0, 0.0, -0.01, 0.02, 0.001),  # hyperbolic, inbound: M ~ -162 deg
+        (60.0, 0.0, 0.0, -0.02, 0.005, 0.0),  # hyperbolic, far inbound: M ~ -4614 deg
+        (5.0, 0.0, 0.0, 0.01, 0.02, 0.001),  # hyperbolic, outbound: M ~ +162 deg
+        (2.5, 0.0, 0.0, -0.002, 0.009, 0.0005),  # elliptic, inbound
+    ]
+    names = ["x", "y", "z", "xdot", "ydot", "zdot"]
+    for k, s in enumerate(states):
+        for c, v in zip(names, s):
+            cart[c][k] = v
+
+    _, mu_sun, mu_total = build_ephem_and_mus()
+    for fmt in ["KEP", "BKEP"]:
+        elems = convert(cart, fmt, num_workers=1)
+        hyper = elems["e"] > 1
+        assert_equal(hyper, [True, True, True, False])
+        assert np.all(elems["ma"][hyper][:2] < 0)
+        assert elems["ma"][1] < -360
+        assert 0 <= elems["ma"][3] < 360
+        if fmt == "KEP":
+            for k in range(3):
+                M = universal_keplerian(mu_sun, *states[k], cart["epochMJD_TDB"][k])[-1]
+                assert_allclose(elems["ma"][k], np.degrees(float(M)), rtol=1e-10)
+
+        back = convert(elems, "CART", num_workers=1)
+        for c in names:
+            assert_allclose(back[c], cart[c], rtol=1e-9, atol=1e-9, err_msg=f"{c} for {fmt}")
+
+        # The orbit_maths reader (used by visualize) must agree with convert().
+        r, v = to_rv(elems, fmt, mu_sun, mu_total)
+        ref_r, ref_v = to_rv(
+            convert(cart, "BCART" if fmt == "BKEP" else "CART", num_workers=1),
+            "BCART" if fmt == "BKEP" else "CART",
+            mu_sun,
+            mu_total,
+        )
+        assert_allclose(r, ref_r, rtol=1e-9, atol=1e-9)
+        assert_allclose(v, ref_v, rtol=1e-9, atol=1e-13)

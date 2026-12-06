@@ -769,7 +769,8 @@ def parse_covariance_row_to_CART(row, gm_total, gm_sun):
         longnode = row["node"] * np.pi / 180.0
         argperi = row["argPeri"] * np.pi / 180.0
         M = row["ma"] * np.pi / 180
-        if np.pi < M:
+        # Only an elliptic M is periodic; a hyperbolic M is signed (issue #605).
+        if e < 1 and np.pi < M:
             M -= 2 * np.pi
 
         mu = gm_total if init_format == "BKEP" else gm_sun
