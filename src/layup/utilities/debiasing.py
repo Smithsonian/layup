@@ -2,7 +2,6 @@ from itertools import product
 from pathlib import Path
 
 import numpy as np
-import healpy as hp
 import pandas as pd
 from layup.utilities.cache_location import default_cache_dir
 
@@ -96,6 +95,11 @@ def debias(ra, dec, epoch_jd_tdb, catalog, bias_dict, nside=256):
     # same row order as bias.dat, and each centre falls in the RING pixel with its
     # row number (issue #603). A NESTED lookup pulls the bias from the wrong sky
     # pixel.
+    # healpy is imported here, not at module level: importing it also loads
+    # matplotlib and astropy.coordinates (about 0.5 s), which every orbitfit
+    # process and worker would otherwise pay even without --debias (#607).
+    import healpy as hp
+
     idx = hp.ang2pix(nside, ra, dec, nest=False, lonlat=True)
 
     # Retrieve the offsets and proper motions from the bias dictionary
