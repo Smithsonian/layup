@@ -94,6 +94,18 @@ def main():
         required=False,
     )
     optional.add_argument(
+        "--per-object-budget",
+        help=(
+            "Wall-clock limit, in seconds, per object. Objects that do not finish in "
+            "time are abandoned and reported with flag 10; the rest of the run is "
+            "written as usual. Default: no limit."
+        ),
+        dest="per_object_budget",
+        type=float,
+        default=None,
+        required=False,
+    )
+    optional.add_argument(
         "--stem",
         help="output file name stem.",
         dest="stem",

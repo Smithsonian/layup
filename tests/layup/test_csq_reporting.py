@@ -23,6 +23,7 @@ from layup.constants import (
     FLAG_INCREMENTAL_NO_FULL_OBS,
     FLAG_NO_ROOT_CONVERGED,
     FLAG_NO_SOLUTION,
+    FLAG_TIME_BUDGET_EXCEEDED,
     FLAG_NOT_ATTEMPTED,
     FLAG_PRIOR_NOT_POSITIVE_DEFINITE,
     NO_CSQ_FLAGS,
@@ -53,8 +54,8 @@ def test_every_flag_that_ran_a_fit_reports_its_chi_square(flag):
     assert _reports_csq(flag)
 
 
-@pytest.mark.parametrize("flag", [FLAG_NOT_ATTEMPTED, FLAG_NO_SOLUTION])
-def test_the_two_flags_with_nothing_to_score_report_nan(flag):
+@pytest.mark.parametrize("flag", [FLAG_NOT_ATTEMPTED, FLAG_NO_SOLUTION, FLAG_TIME_BUDGET_EXCEEDED])
+def test_the_flags_with_nothing_to_score_report_nan(flag):
     assert not _reports_csq(flag)
 
 
