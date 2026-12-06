@@ -184,11 +184,8 @@ def execute(args):
 
     logger.info("Starting orbitfit...")
 
-    if args.g and args.i == "gauss":
-        args.i = None
-    elif args.g and args.i != None:
-        logger.error("Cannot provide both an IOD and initial guess file.")
-        sys.exit("ERROR: IOD and initial guess file cannot be called together")
+    # -g and --iod work together: objects with a converged guess start from it,
+    # and the IOD (default 'auto') fits the rest.
 
     supported_file_formats = ["mpc80col", "ades_csv", "ades_psv", "ades_xml", "ades_hdf5"]
     find_file_or_exit(arg_fn=args.input, argname="positional input")
