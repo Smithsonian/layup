@@ -162,6 +162,8 @@ namespace orbit_fit
             return std::nullopt;
         }
 
+        // Roots whose topocentric range is not positive are dropped in the loop
+        // below, so res can still come out empty.
         std::sort(roots.begin(), roots.end(), [](const double a, const double b)
                   { return a > b; });
 
@@ -178,6 +180,19 @@ namespace orbit_fit
 
             // Compute a2 and a3
             double a2 = a + (MU_BARY * b) / root3;
+
+            // a2 is the topocentric range at t2, measured along rho2. The
+            // polynomial's root is |r2|, the distance from the barycentre, so a
+            // root can be real and large while a2 is negative: the object would
+            // be behind the observer. Classical Gauss IOD discards such roots.
+            // Keeping one is not harmless: the optical residual is the same at a
+            // detection and at its antipode, so LM from this root can converge on
+            // the mirrored orbit with a good chi-square (#613).
+            if (!(a2 > 0.0))
+            {
+                continue;
+            }
+
             double num3 = 6.0 * (d(0, 2) * (tau3 / tau1) - d(1, 2) * (tau / tau1)) * root3 +
                           MU_BARY * d(0, 2) * ((tau * tau) - (tau3 * tau3)) * (tau3 / tau1);
             double den3 = 6.0 * root3 + MU_BARY * ((tau * tau) - (tau1 * tau1));
@@ -219,6 +234,10 @@ namespace orbit_fit
             res.push_back(soln);
         }
 
+        if (res.empty())
+        {
+            return std::nullopt;
+        }
         return res;
     }
 
