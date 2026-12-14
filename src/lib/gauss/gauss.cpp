@@ -220,8 +220,11 @@ namespace orbit_fit
             double vy = v2.y();
             double vz = v2.z();
 
-            // Apply light-time correction
-            double ltt = r2.norm() / SPEED_OF_LIGHT;
+            // Apply light-time correction. The light travel time is set by the
+            // distance from the observer, a2 (rho2 is a unit vector, and roots
+            // with a2 <= 0 were skipped above), not by |r2|, the distance from
+            // the barycentre.
+            double ltt = a2 / SPEED_OF_LIGHT;
             double corrected_t = triplet[1].epoch;
             corrected_t -= ltt;
 
