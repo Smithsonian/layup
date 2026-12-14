@@ -1349,12 +1349,23 @@ namespace orbit_fit
         // observations, so the data-only chi-square (chi2_final) is assessed over
         // the new-obs rows themselves. Skip the check when there are no rows to
         // avoid a divide-by-zero (a prior-only update, which the driver avoids).
-        size_t nrows = total_residual_rows(detections);
-        size_t ndof = (prior_info != nullptr) ? nrows : (nrows - npar);
+        //
+        // dof is signed: with fewer residual rows than parameters (e.g. two
+        // astrometric observations, 4 rows for 6 parameters) rows - npar is
+        // negative. As size_t it wrapped to ~1.8e19, which made the check below
+        // pass for any chi-square. Such a fit is not determined by the data, so a
+        // converged one is reported as flag 10 instead of being accepted. dof == 0
+        // (exactly determined) skips the chi-square check, as before.
+        long nrows = (long)total_residual_rows(detections);
+        long ndof = (prior_info != nullptr) ? nrows : (nrows - (long)npar);
         double thresh = 10.0;
-        if (ndof > 0 && (chi2_final / ndof) > thresh)
+        if (ndof > 0 && (chi2_final / (double)ndof) > thresh)
         {
             flag = 2;
+        }
+        if (ndof < 0 && flag == 0)
+        {
+            flag = 10;
         }
 
         cov = C.inverse();
@@ -1506,7 +1517,7 @@ namespace orbit_fit
         int success = 1;
         size_t iters;
         double chi2_final;
-        size_t dof;
+        long dof;
 
         // Non-grav g(r) law [alpha,nm,nn,nk,r0]; empty -> the default inverse-square.
         if (!gofr.empty() && gofr.size() != 5)
@@ -1568,7 +1579,7 @@ namespace orbit_fit
                 nactive++;
             }
         int npar = per_arc ? 6 + 2 * nactive : 6 + nactive;
-        dof = total_residual_rows(detections) - npar;
+        dof = (long)total_residual_rows(detections) - (long)npar;
 
         FitResult result;
 	
