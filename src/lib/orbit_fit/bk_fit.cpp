@@ -95,17 +95,29 @@ FitResult run_bk_native_fit(
     // were tuned for the Cartesian fit's convergence and reused as-is.
     double lambda = (ARCSEC_PER_RAD * ARCSEC_PER_RAD) / 1000.0;
     const double rho_accept = 0.1;
-    double chi2_prev = HUGE_VAL;
-    double chi2_cur = HUGE_VAL;
-    Eigen::Matrix<double, 6, 6> C_no_lambda;  // last accepted Hessian sans Marquardt damping
+    Eigen::Matrix<double, 6, 6> C_no_lambda;  // Hessian sans Marquardt damping at the accepted state
     bool have_accepted_step = false;
 
     const size_t iter_max = 100;
     const double eps = 1e-12;
+    const Eigen::Matrix<double, 6, 6> I6 = Eigen::Matrix<double, 6, 6>::Identity();
+
+    // Gain ratio and rejection as in the Cartesian fit:
+    // a trial bk_acc + dX is scored by its own actual against predicted
+    // reduction; a rejected trial returns to bk_acc and is re-solved there with
+    // more damping from the stored normal equations (no new integration); and
+    // convergence is decided by the undamped step at bk_acc.
+    BKState bk_acc = bk;
+    double chi2_acc = HUGE_VAL;
+    Eigen::Matrix<double, 6, 6> C_data_acc;
+    Eigen::Matrix<double, 6, 1> grad_acc;
+    Eigen::Matrix<double, 6, 1> dX;
+    double pred = 0.0;
+
     size_t iters;
     for (iters = 0; iters < iter_max; iters++)
     {
-        // --- Build current Cartesian state from BK ---
+        // --- Build the trial Cartesian state from BK ---
         const Eigen::Matrix<double, 6, 1> cart_now = bk_to_cartesian(bk, fid);
         struct reb_particle p0;
         p0.x = cart_now(0);  p0.y = cart_now(1);  p0.z = cart_now(2);
@@ -140,58 +152,83 @@ FitResult run_bk_native_fit(
         const Eigen::Matrix<double, 6, 6> J = dcart_dbk(bk, fid);
         const Eigen::MatrixXd B_bk = B_cart * J;
 
-        // --- Normal equations in BK basis with Marquardt damping + fixed prior ---
+        // --- Normal equations in BK basis + fixed prior ---
         const Eigen::MatrixXd Bt = B_bk.transpose();
         const Eigen::MatrixXd BtW = Bt * W;
-        Eigen::Matrix<double, 6, 6> C_data = BtW * B_bk;  // pure data Hessian
-        Eigen::Matrix<double, 6, 6> C = C_data
-                                       + lambda * Eigen::Matrix<double, 6, 6>::Identity()
-                                       + P_prior;
+        const Eigen::Matrix<double, 6, 6> C_data = BtW * B_bk;  // pure data Hessian
 
         // bk as a 6-vector for the prior-gradient term.  The prior mean is zero
         // (only gdot is constrained), so grad_prior = P_prior * bk_vec.
         Eigen::Matrix<double, 6, 1> bk_vec;
         bk_vec << bk.alpha, bk.beta, bk.gamma, bk.adot, bk.bdot, bk.gdot;
-        Eigen::Matrix<double, 6, 1> grad = BtW * r_vec + P_prior * bk_vec;
+        const Eigen::Matrix<double, 6, 1> grad = BtW * r_vec + P_prior * bk_vec;
 
         // chi-square including the prior contribution
         const double chi2_data = (r_vec.transpose() * W * r_vec)(0);
         const double chi2_prior = bk_vec.transpose() * P_prior * bk_vec;
-        chi2_cur = chi2_data + chi2_prior;
+        const double chi2_cur = chi2_data + chi2_prior;
 
-        // --- Solve and Marquardt accept/reject ---
-        Eigen::Matrix<double, 6, 1> dX = C.colPivHouseholderQr().solve(-grad);
-        const double rho_num = chi2_prev - chi2_cur;
-        const double rho_den = (dX.transpose() * (lambda * dX - grad)).norm();
-        const double rho = rho_den > 0.0 ? rho_num / rho_den : -1.0;
+        // --- Accept or reject the trial (the seed is accepted as it stands) ---
+        bool accept;
+        if (!have_accepted_step)
+        {
+            if (std::isnan(chi2_cur))
+                break;  // the seed cannot be evaluated: flag stays nonzero
+            accept = true;
+        }
+        else
+        {
+            accept = pred > 0.0 && (chi2_acc - chi2_cur) > rho_accept * pred;
+        }
 
-        if (rho > rho_accept)
+        if (accept)
         {
             lambda *= 0.5;
-            bk.alpha += dX(0);
-            bk.beta  += dX(1);
-            bk.gamma += dX(2);
-            bk.adot  += dX(3);
-            bk.bdot  += dX(4);
-            bk.gdot  += dX(5);
-            chi2_prev = chi2_cur;
+            bk_acc = bk;
+            chi2_acc = chi2_cur;
+            C_data_acc = C_data;
+            grad_acc = grad;
             C_no_lambda = C_data + P_prior;  // Hessian for the final covariance
             have_accepted_step = true;
         }
         else
         {
             lambda *= 2.0;
+            bk = bk_acc;
         }
 
-        // --- Convergence (same predicate as the Cartesian fit) ---
-        Eigen::MatrixXd dX_mat = dX;
-        if (converged(dX_mat, eps, chi2_cur))
+        // --- Damped step from the accepted state ---
+        dX = (C_data_acc + lambda * I6 + P_prior).colPivHouseholderQr().solve(-grad_acc);
+
+        // --- Convergence (same tests as the Cartesian fit), at each newly
+        //     accepted state, on the undamped step there ---
+        if (accept)
         {
-            result.flag = 0;
-            result.csq = chi2_cur;
-            break;
+            const Eigen::Matrix<double, 6, 1> gn =
+                (C_data_acc + P_prior).colPivHouseholderQr().solve(-grad_acc);
+            const double gain_gn = -grad_acc.dot(gn);
+            Eigen::MatrixXd gn_mat = gn;
+            if (converged(gn_mat, eps, chi2_acc) ||
+                (std::isfinite(gain_gn) && gain_gn < CHI2_GAIN_TOL))
+            {
+                result.flag = 0;
+                result.csq = chi2_acc;
+                break;
+            }
         }
+
+        // --- Take the trial step ---
+        pred = (dX.transpose() * (lambda * dX - grad_acc))(0, 0);
+        bk.alpha += dX(0);
+        bk.beta  += dX(1);
+        bk.gamma += dX(2);
+        bk.adot  += dX(3);
+        bk.bdot  += dX(4);
+        bk.gdot  += dX(5);
     }
+
+    // Report the last accepted state, whatever ended the loop.
+    bk = bk_acc;
 
     result.niter = (int)iters;
 

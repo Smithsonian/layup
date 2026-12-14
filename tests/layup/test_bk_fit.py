@@ -209,7 +209,18 @@ def test_bk_native_fit_recovers_known_state(name, state, arc_days, nobs):
     ],
 )
 def test_bk_native_fit_recovers_from_perturbed_seed(name, state, arc_days, nobs, rel_perturb):
-    """With a 0.1%-perturbed seed, the LM loop still converges to the truth state."""
+    """With a 0.1%-perturbed seed, the LM loop still converges to the truth state.
+
+    "To the truth" is judged in the fit's own covariance, not by a relative
+    tolerance on the state.  These observations are noise-free and seen from
+    the barycentre, so there is no parallax: the 0.1% seed offset is only
+    0.35 sigma (main belt) and 0.005 sigma (TNO) of what the data determine.
+    A state tolerance of rtol = 1e-6 demanded far more than the data hold;
+    the old loop met it only by iterating on damping-shrunk steps far past the
+    minimum, which is the false convergence the corrected loop removes.
+    The fit must reach the chi-square floor, land within 1e-3 sigma of the
+    truth, and close at least 90% of the seed's offset (in sigma).
+    """
     ephem = get_ephem(CACHE)
     truth_epoch = 2460000.5
     obs_times = np.linspace(truth_epoch - 0.5 * arc_days, truth_epoch + 0.5 * arc_days, nobs)
@@ -222,13 +233,20 @@ def test_bk_native_fit_recovers_from_perturbed_seed(name, state, arc_days, nobs,
 
     result = run_bk_native_fit(ephem, seed, obs, MU_SUN)
     assert result.flag == 0, f"[{name}] BK fit did not converge (flag={result.flag})"
-    np.testing.assert_allclose(
-        np.asarray(result.state),
-        np.asarray(state),
-        rtol=1e-6,
-        atol=1e-9,
-        err_msg=f"[{name}] BK fit did not recover truth from perturbed seed",
-    )
+    # Same floor as test_bk_native_fit_recovers_known_state.
+    assert result.csq < 1e-6, f"[{name}] BK fit chi-square unexpectedly large: {result.csq}"
+
+    cov = np.asarray(result.cov).reshape(6, 6)
+
+    def sigmas(d):
+        return float(np.sqrt(d @ np.linalg.solve(cov, d)))
+
+    off_fit = sigmas(np.asarray(result.state) - np.asarray(state))
+    off_seed = sigmas(perturbed - np.asarray(state))
+    assert off_fit < 1e-3, f"[{name}] fit lands {off_fit:.3g} sigma from truth"
+    assert (
+        off_fit < 0.1 * off_seed
+    ), f"[{name}] fit closed too little of the seed offset: {off_seed:.3g} -> {off_fit:.3g} sigma"
     # niter should be > 1 since we actually had to iterate.
     assert result.niter >= 1, f"[{name}] niter={result.niter} -- expected at least 1"
 

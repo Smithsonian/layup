@@ -953,6 +953,14 @@ namespace orbit_fit
     // `N` is the NORMAL MATRIX (B^T W B), not the covariance -- the variable is called `C` at the
     // call site, which is a trap: the formal variance is (N^-1)_ii, so using N_ii directly would
     // TIGHTEN the tolerance as the data improve, i.e. exactly backwards.
+    // Second convergence test: the decrease in chi-square that the
+    // undamped (Gauss-Newton) step g^T N^-1 g predicts at an accepted state. Below this the
+    // fit is at its minimum for any statistical purpose (a step of ~1e-3 sigma), while the
+    // absolute step test above can sit at the noise floor of the residuals: a 42 au object
+    // fit in BK coordinates stalls with Gauss-Newton steps of 4e-11, far above eps = 1e-12,
+    // at a chi-square already fixed to ten digits.
+    constexpr double CHI2_GAIN_TOL = 1e-6;
+
     int converged(const Eigen::MatrixXd &dX, double eps, double chi2,
                   const Eigen::MatrixXd *N = nullptr, double frac = 0.0)
     {
@@ -1212,28 +1220,96 @@ namespace orbit_fit
 
         int flag = 1;
 
-        double chi2_prev = HUGE_VAL;
-        // #477: the scaled tolerance is built from the normal matrix at the CURRENT state. Before
-        // any step has been ACCEPTED that is the seed's, and on a weakly determined object its
-        // sigma is large enough that the first step passes -- the fit then returns flag = 0 having
-        // never moved. Measured on 48,000 MPC objects at frac = 0.01 that is 13.8% of the
-        // short-arc section, against zero with the absolute test. So the scaled test is not
-        // allowed to fire until the loop has accepted a step.
+        // Levenberg-Marquardt with a correct gain ratio and true rejection.
+        //
+        // The loop used to compute the residuals at the current state and compare
+        // that chi-square with the one before the last accepted step. So the gain
+        // ratio set the actual reduction of the PREVIOUS step against the predicted
+        // reduction of the NEW one. A step that made chi-square worse was never
+        // undone: "reject" only doubled lambda and left the state where the bad
+        // step had put it. Nothing could then be accepted, since the state, and
+        // with it the chi-square, no longer changed. Lambda doubled until the
+        // damped step fell below eps, and the fit reported convergence (flag 0)
+        // at a point that was not a minimum.
+        //
+        // Now:
+        //  - the state is the last ACCEPTED iterate (x_acc, obj_acc). A trial
+        //    x_acc + dX is evaluated, and its actual reduction obj_acc - obj is
+        //    compared with the reduction that the same step predicted;
+        //  - a rejected trial returns to x_acc, and the step is re-solved there
+        //    with a larger lambda from the stored residuals and partials, with
+        //    no new integration;
+        //  - convergence is tested on the UNDAMPED (Gauss-Newton) step at x_acc,
+        //    and only once the damped step there is already below tolerance. A
+        //    step made small by damping alone does not pass, and the reported
+        //    state, chi-square, residuals and normal matrix all belong to x_acc.
         bool have_accepted_step = false;
+        // The #477 scaled tolerance is built from the normal matrix at an accepted
+        // state. That keeps the old guard: it may not fire on the seed, whose sigma
+        // on a weakly determined object is large enough for the first step to pass.
+        bool scaled_ok = false;
 
-        // Initialise so that a fit which runs to iter_max without converging (or
-        // iter_max == 0) reports a meaningful chi-square rather than whatever the
-        // caller left in this out-parameter. chi2_final is refreshed every
-        // iteration below.
         chi2_final = HUGE_VAL;
-
         double rho_accept = 0.1;
-
-        // Do an initial step
         double lambda = (ARCSEC_PER_RAD * ARCSEC_PER_RAD) / 1000;
+
+        // Last accepted iterate.
+        struct reb_particle p_acc = p0;
+        double a123_acc[3] = {a123[0], a123[1], a123[2]};
+        double a123b_acc[3] = {a123b[0], a123b[1], a123b[2]};
+        double obj_acc = HUGE_VAL;
+        double chi2d_acc = HUGE_VAL;
+        std::vector<residuals> resid_acc;
+        std::vector<partials> partials_acc;
+        Eigen::VectorXd prior_dx_acc;
+        Eigen::MatrixXd C_acc;
+
+        auto prior_offset = [&](void) {
+            Eigen::VectorXd d;
+            if (prior_info != nullptr)
+            {
+                d.resize(npar);
+                d(0) = p0.x - x0(0);
+                d(1) = p0.y - x0(1);
+                d(2) = p0.z - x0(2);
+                d(3) = p0.vx - x0(3);
+                d(4) = p0.vy - x0(4);
+                d(5) = p0.vz - x0(5);
+                for (int k = 0; k < nactive; k++)
+                    d(6 + k) = a123[active[k]] - x0(6 + k);
+            }
+            return d;
+        };
+        auto apply_step = [&](const Eigen::MatrixXd &d) {
+            p0.x += d(0);
+            p0.y += d(1);
+            p0.z += d(2);
+            p0.vx += d(3);
+            p0.vy += d(4);
+            p0.vz += d(5);
+            for (int k = 0; k < nactive; k++)
+                a123[active[k]] += d(6 + k);
+            // Arc-B amplitudes occupy the second amplitude block (cols
+            // 6+nactive..) in the per-arc fit.
+            if (per_arc)
+                for (int k = 0; k < nactive; k++)
+                    a123b[active[k]] += d(6 + nactive + k);
+        };
+        auto restore_accepted = [&](void) {
+            p0 = p_acc;
+            for (int i = 0; i < 3; i++)
+            {
+                a123[i] = a123_acc[i];
+                a123b[i] = a123b_acc[i];
+            }
+        };
+
+        double pred = 0.0; // reduction of the objective predicted for the trial step
+        Eigen::MatrixXd grad;
+
         for (iters = 0; iters < iter_max; iters++)
         {
-
+            // Evaluate the trial state p0 (the seed on the first pass).
             compute_residuals(ephem, p0, epoch,
                               detections,
                               resid_vec,
@@ -1245,101 +1321,109 @@ namespace orbit_fit
                               nongrav_mask, a123, gofr,
                               per_arc ? a123b : nullptr);
 
-            // #419 sequential update: offset of the current iterate from the
-            // prior mean, for the prior gradient term Lambda0*(x - x0). Empty and
-            // unused when there is no prior.
-            Eigen::VectorXd prior_dx;
-            if (prior_info != nullptr)
-            {
-                prior_dx.resize(npar);
-                prior_dx(0) = p0.x - x0(0);
-                prior_dx(1) = p0.y - x0(1);
-                prior_dx(2) = p0.z - x0(2);
-                prior_dx(3) = p0.vx - x0(3);
-                prior_dx(4) = p0.vy - x0(4);
-                prior_dx(5) = p0.vz - x0(5);
-                for (int k = 0; k < nactive; k++)
-                    prior_dx(6 + k) = a123[active[k]] - x0(6 + k);
-            }
+            // #419 sequential update: offset of the trial from the prior mean, for
+            // the prior gradient term Lambda0*(x - x0). Empty without a prior.
+            Eigen::VectorXd prior_dx = prior_offset();
 
-            Eigen::MatrixXd grad;
-            compute_dX(resid_vec, partials_vec, W, dX, C, chi2, grad, lambda, npar,
+            // Solve for the next step at the reduced lambda an acceptance would
+            // bring; a rejection discards it.
+            compute_dX(resid_vec, partials_vec, W, dX, C, chi2, grad, 0.5 * lambda, npar,
                        prior_info, prior_info != nullptr ? &prior_dx : nullptr);
 
             double chi2_d = chi2(0, 0);
-            // Track the most recent chi-square so the reported value is honest
-            // even when the loop exits by exhausting iter_max (e.g. the LM is
-            // stuck rejecting steps against a gross outlier, dX -> 0). The
-            // reported value is always the data-only chi-square (over the new
-            // observations); the prior's contribution is folded into the LM gain
-            // ratio below, not into chi2_final.
-            chi2_final = chi2_d;
 
-            // A NaN chi-square means the fit has diverged (e.g. from a
-            // degenerate IOD seed on a too-short tracklet). Stop immediately,
-            // leaving flag != 0, so the result is reported as a failure rather
-            // than grinding through every remaining iteration on NaNs.
-            if (std::isnan(chi2_d))
-            {
-                chi2_final = chi2_d;
-                break;
-            }
-
-            // Full regularised objective for the LM gain ratio: data chi-square
-            // over the new obs plus the prior quadratic (x - x0)^T Lambda0 (x - x0).
-            // With a strong prior and few new obs (the common steady-state case)
-            // the new-obs chi-square barely moves, so scoring steps on the data
-            // term alone would stall the damping; the prior term keeps it honest.
+            // Full regularised objective for the gain ratio: data chi-square over
+            // the new obs plus the prior quadratic (x - x0)^T Lambda0 (x - x0).
+            // With a strong prior and few new obs the new-obs chi-square barely
+            // moves, so scoring steps on the data term alone would stall the
+            // damping; the prior term keeps it honest. The reported chi-square
+            // (chi2_final) is always the data-only value.
             double obj = chi2_d;
             if (prior_info != nullptr)
                 obj += prior_dx.dot((*prior_info) * prior_dx);
 
-            double rho = (chi2_prev - obj) / (dX.transpose() * (lambda * dX - grad)).norm();
-
-            if (rho > rho_accept)
+            // The seed is accepted as it stands. A trial is accepted when it
+            // achieves at least rho_accept of the reduction its step predicted.
+            // A NaN chi-square (a diverged trial) fails the comparison and is
+            // rejected like any other bad step.
+            bool accept;
+            if (!have_accepted_step)
             {
+                if (std::isnan(obj))
+                {
+                    // The seed itself cannot be evaluated: report failure.
+                    chi2_final = chi2_d;
+                    break;
+                }
+                accept = true;
+            }
+            else
+            {
+                accept = pred > 0.0 && (obj_acc - obj) > rho_accept * pred;
+            }
 
-                // Accept the step
-                // Reduce lambda
-                // Update the state
-                // Repeat, unless too many iterations
-
-                lambda *= 0.5; // reduce lambda and update the state
-                p0.x += dX(0);
-                p0.y += dX(1);
-                p0.z += dX(2);
-                p0.vx += dX(3);
-                p0.vy += dX(4);
-                p0.vz += dX(5);
-                for (int k = 0; k < nactive; k++)
-                    a123[active[k]] += dX(6 + k);
-                // Arc-B amplitudes occupy the second amplitude block (cols
-                // 6+nactive..) in the per-arc fit.
-                if (per_arc)
-                    for (int k = 0; k < nactive; k++)
-                        a123b[active[k]] += dX(6 + nactive + k);
-                chi2_prev = obj;
+            if (accept)
+            {
+                lambda *= 0.5;
+                p_acc = p0;
+                for (int i = 0; i < 3; i++)
+                {
+                    a123_acc[i] = a123[i];
+                    a123b_acc[i] = a123b[i];
+                }
+                obj_acc = obj;
+                chi2d_acc = chi2_d;
+                resid_acc = resid_vec;
+                partials_acc = partials_vec;
+                prior_dx_acc = prior_dx;
+                C_acc = C;
+                scaled_ok = have_accepted_step; // not on the seed (#477 guard)
                 have_accepted_step = true;
             }
             else
             {
-
-                // Reject the step
-                // leave the state
-                // increase lambda
-                // repeat, unless too many iterations
-
+                // Return to the accepted state and re-solve with more damping.
                 lambda *= 2.0;
+                restore_accepted();
+                compute_dX(resid_acc, partials_acc, W, dX, C, chi2, grad, lambda, npar,
+                           prior_info, prior_info != nullptr ? &prior_dx_acc : nullptr);
+            }
+            chi2_final = chi2d_acc;
+
+            // Convergence, tested at each newly accepted state on the UNDAMPED step
+            // there, so that damping alone cannot pass it: either that step is below
+            // the tolerance, or the chi-square decrease it predicts, g^T N^-1 g, is
+            // below CHI2_GAIN_TOL. Rejections leave the accepted state, and so the
+            // verdict, unchanged.
+            if (accept)
+            {
+                const Eigen::MatrixXd *Nconv = scaled_ok ? &C_acc : nullptr;
+                Eigen::MatrixXd dX_gn, C_gn, chi2_gn, grad_gn;
+                compute_dX(resid_acc, partials_acc, W, dX_gn, C_gn, chi2_gn, grad_gn, 0.0, npar,
+                           prior_info, prior_info != nullptr ? &prior_dx_acc : nullptr);
+                const double gain_gn = -(grad_gn.transpose() * dX_gn)(0, 0);
+                if (converged(dX_gn, eps, chi2d_acc, Nconv, conv_frac) ||
+                    (std::isfinite(gain_gn) && gain_gn < CHI2_GAIN_TOL))
+                {
+                    flag = 0;
+                    break;
+                }
             }
 
-            int cflag = converged(dX, eps, chi2_d,
-                                  have_accepted_step ? &C : nullptr, conv_frac);
-            if (cflag)
-            {
-                flag = 0;
-                chi2_final = chi2_d;
-                break;
-            }
+            // Take the trial step.
+            pred = (dX.transpose() * (lambda * dX - grad))(0, 0);
+            apply_step(dX);
+        }
+
+        // Report the last accepted iterate, whatever ended the loop: its state,
+        // data chi-square, residuals, partials and undamped normal matrix agree.
+        if (have_accepted_step)
+        {
+            restore_accepted();
+            resid_vec = resid_acc;
+            partials_vec = partials_acc;
+            C = C_acc;
+            chi2_final = chi2d_acc;
         }
 
         // Degrees of freedom for the reduced-chi-square quality check. In an
