@@ -71,6 +71,7 @@ def test_orbitfit_3I_ATLAS_matches_jpl_horizons():
         fit_epoch,
         ref_epoch,
         atol=1e-6,
+        rtol=0,  # assert_allclose's default rtol=1e-7 is ~0.25 day at JD 2.46e6
         err_msg=(
             f"layup chose epoch {fit_epoch} but the JPL reference is at {ref_epoch}; "
             "the fixture or layup's epoch-selection logic changed -- regenerate the reference."
