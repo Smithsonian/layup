@@ -113,3 +113,34 @@ def test_apophis_2013_radar_matches_jpl_horizons():
     # above that. The single-position model would miss by orders of magnitude.
     assert pos_rel < 1e-6, f"radar fit position drift {pos_rel:.2e} vs JPL Horizons"
     assert vel_rel < 1e-5, f"radar fit velocity drift {vel_rel:.2e} vs JPL Horizons"
+
+
+def test_transmitter_extrapolation_matches_exact_transmitter_state():
+    """The monostatic fallback places the transmitting station at t_receive - tau by
+    a Taylor step, x - v tau + a tau^2 / 2. A ``trx`` column instead makes the driver
+    evaluate the station state at the transmit epoch exactly. For the delay rows the
+    two must give the same orbit. With the sign of the acceleration term wrong, the
+    station was 0.3-1.9 km off, the delays shifted by a tau^2 / c (1-7 us), and the
+    two fits differed by about 20 formal standard deviations.
+
+    Delay rows only: the exact path interpolates the round-trip time between delay
+    rows, which misplaces a Doppler-only row far from any delay."""
+    data, guess, _, _ = _build_inputs()
+    data = data[np.isfinite(data["delay"])]
+
+    import numpy.lib.recfunctions as rfn
+
+    with_trx = rfn.append_fields(data, "trx", data["stn"].copy(), usemask=False)
+
+    fits = []
+    for d in (data, with_trx):
+        fit = orbitfit(d, cache_dir=CACHE, initial_guess=guess, engine="cartesian")
+        assert fit[0]["flag"] == 0, f"radar fit did not converge (flag={fit[0]['flag']})"
+        fits.append(fit[0])
+
+    taylor, exact = fits
+    keys = ("x", "y", "z", "xdot", "ydot", "zdot")
+    dx = np.array([taylor[k] - exact[k] for k in keys])
+    cov = np.array([exact[c] for c in get_cov_columns()]).reshape(6, 6)
+    d_m = float(np.sqrt(dx @ np.linalg.solve(cov, dx)))
+    assert d_m < 0.5, f"Taylor-step and exact transmitter fits differ by {d_m:.2f} sigma"
