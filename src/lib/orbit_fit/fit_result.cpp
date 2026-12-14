@@ -46,6 +46,19 @@ namespace orbit_fit
         bool per_arc = false;
         double a1_arc2 = 0.0, a2_arc2 = 0.0, a3_arc2 = 0.0;
         double a1_arc2_unc = 0.0, a2_arc2_unc = 0.0, a3_arc2_unc = 0.0;
+        // Joint covariance of a non-grav fit beyond the 6x6 state block `cov`.
+        // ng_cross is the 6x3 state-amplitude block, row-major
+        // (ng_cross[i*3 + p] = Cov(state_i, A_{p+1})); ng_cov is the 3x3
+        // amplitude block (ng_cov[p*3 + q] = Cov(A_{p+1}, A_{q+1})). Entries for
+        // parameters that were not fitted stay zero. Without them a prediction
+        // can only use the marginal state covariance, which overstates the
+        // uncertainty inside the observed arc and understates it outside.
+        std::array<double, 18> ng_cross{};
+        std::array<double, 9> ng_cov{};
+        // The g(r) law [alpha, nm, nn, nk, r0] the amplitudes refer to. The
+        // default is the asteroidal inverse square used when the fit was given
+        // none; predictions and propagations must use the same law.
+        std::array<double, 5> gofr = {1.0, 2.0, 1.0, 0.0, 1.0};
     } FitResult;
 
     static void orbit_fit_result_bindings(py::module &m)
@@ -76,7 +89,13 @@ namespace orbit_fit
             .def_readwrite("a3_arc2", &orbit_fit::FitResult::a3_arc2, "Later-arc (arc B) A3 (au/day^2)")
             .def_readwrite("a1_arc2_unc", &orbit_fit::FitResult::a1_arc2_unc, "1-sigma uncertainty on arc-B A1")
             .def_readwrite("a2_arc2_unc", &orbit_fit::FitResult::a2_arc2_unc, "1-sigma uncertainty on arc-B A2")
-            .def_readwrite("a3_arc2_unc", &orbit_fit::FitResult::a3_arc2_unc, "1-sigma uncertainty on arc-B A3");
+            .def_readwrite("a3_arc2_unc", &orbit_fit::FitResult::a3_arc2_unc, "1-sigma uncertainty on arc-B A3")
+            .def_readwrite("ng_cross", &orbit_fit::FitResult::ng_cross,
+                           "6x3 state-amplitude covariance, row-major: [i*3+p] = Cov(state_i, A_{p+1})")
+            .def_readwrite("ng_cov", &orbit_fit::FitResult::ng_cov,
+                           "3x3 amplitude covariance, row-major: [p*3+q] = Cov(A_{p+1}, A_{q+1})")
+            .def_readwrite("gofr", &orbit_fit::FitResult::gofr,
+                           "g(r) law [alpha, nm, nn, nk, r0] the amplitudes refer to");
     }
 
 } // namespace orbit_fit

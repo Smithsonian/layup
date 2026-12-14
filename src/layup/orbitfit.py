@@ -88,6 +88,7 @@ from layup.iod import filter_candidates_by_residual, get_iod, iod_methods, parti
 
 from layup.utilities.astrometric_uncertainty import astrometric_uncertainty_Veres2017
 from layup.utilities.data_processing_utilities import (
+    get_nongrav_cov_columns,
     LayupObservatory,
     create_chunks,
     get_cov_columns,
@@ -358,6 +359,31 @@ def _select_nongrav_auto(
     return res_grav  # no non-grav model is warranted
 
 
+def _nongrav_cov_row(res, nongrav_names, success, per_arc=False):
+    """Values for the get_nongrav_cov_columns block of one output row.
+
+    The state-amplitude and amplitude-amplitude covariances of the parameters
+    the fit adopted, and the g(r) law they refer to. NaN for parameters that
+    were not adopted, for a failed fit, and for a per-arc fit, whose amplitudes
+    change at an arc boundary that one joint covariance cannot describe.
+    """
+    names = [str(n).upper() for n in nongrav_names]
+    if not names:
+        return ()
+    mask = getattr(res, "nongrav_mask", 0) if (success and not per_arc) else 0
+    on = {n: bool(mask & _NONGRAV_BITS[n]) for n in names}
+    idx = {"A1": 0, "A2": 1, "A3": 2}
+    cross, acov = list(res.ng_cross), list(res.ng_cov)
+    vals = [cross[i * 3 + idx[n]] if on[n] else np.nan for n in names for i in range(6)]
+    vals += [
+        acov[idx[a] * 3 + idx[b]] if (on[a] and on[b]) else np.nan
+        for k, a in enumerate(names)
+        for b in names[k + 1 :]
+    ]
+    vals += list(res.gofr) if any(on.values()) else [np.nan] * 5
+    return tuple(vals)
+
+
 def _get_result_dtypes(primary_id_column_name: str, nongrav_names=(), per_arc=False):
     """Helper function to create the result dtype with the correct primary ID column name.
 
@@ -400,6 +426,10 @@ def _get_result_dtypes(primary_id_column_name: str, nongrav_names=(), per_arc=Fa
         # that both existing layout invariants still hold: the fingerprint stays
         # last, and the non-grav columns stay immediately before it.
         + [(name, "i1") for name in OUTCOME_COLUMNS]
+        # Joint covariance of a non-grav fit beyond the 6x6 state block, and its
+        # g(r) law (get_nongrav_cov_columns). Placed ahead of the value columns
+        # so those keep their place immediately before the fingerprint.
+        + [(col, "f8") for col in get_nongrav_cov_columns(nongrav_names)]
         + [  # non-grav params (issue #351), value + 1-sigma per fitted param
             (col, "f8") for n in nongrav_names for col in (n.lower(), n.lower() + "_unc")
         ]
@@ -943,7 +973,11 @@ def create_empty_result(id, dtypes):
             + (np.nan,) * 36  # Flat covariance matrix
             # never attempted: not converged, no stage reached, no gate applied
             + (FitOutcome().as_row(FLAG_NOT_ATTEMPTED) if "converged" in dtypes.names else ())
-            # non-grav columns (issue #351): NaN per a1/a2/a3 (+ _unc) that is present
+            # joint-covariance and g(r) columns, then the non-grav values (issue
+            # #351): NaN per a1/a2/a3 (+ _unc) that is present
+            + tuple(
+                np.nan for _ in get_nongrav_cov_columns([n for n in ("a1", "a2", "a3") if n in dtypes.names])
+            )
             + tuple(np.nan for n in ("a1", "a2", "a3") if n in dtypes.names for _ in (0, 1))
             # obs fingerprint (issue #419): empty hash never matches, so a failed
             # or invalid fit is always retried next cycle rather than skipped.
@@ -1665,6 +1699,7 @@ def _orbitfit(
         if not success:
             _warn_if_short_arc(jds, data[primary_id_column_name][0])
         cov_matrix = tuple(res.cov[i] for i in range(36)) if success else (np.nan,) * 36
+        nongrav_cov_cols = _nongrav_cov_row(res, nongrav_names, success, per_arc)
         nongrav_cols = ()
         if nongrav_names:
             # Report each parameter only if it was actually adopted (its bit is set
@@ -1716,6 +1751,7 @@ def _orbitfit(
                 )
                 + cov_matrix  # Flat covariance matrix
                 + outcome.as_row(res.flag)  # the outcome columns
+                + nongrav_cov_cols  # joint covariance + g(r), when fit_nongrav
                 + nongrav_cols  # non-grav params + uncertainties (issue #351), when fit_nongrav
                 + per_arc_cols  # later-arc amplitudes (comet linkage), when per_arc
                 + (obs_hash, nobs_fit)  # obs fingerprint (issue #419)
@@ -1783,7 +1819,12 @@ def orbitfit(
         parsimonious non-grav model that is well-conditioned and statistically
         significant is adopted (the A1/A2/A3 columns are all present, with only the
         adopted params filled and the rest NaN). For each fitted param an ``a{n}``
-        value and ``a{n}_unc`` 1-sigma column (au/day^2) are added to the result.
+        value and ``a{n}_unc`` 1-sigma column (au/day^2) are added to the result,
+        with the rest of the joint covariance: ``cov_0_a{n}`` .. ``cov_5_a{n}``
+        (covariance with the state, always in the BCART_EQ basis), ``cov_a{n}_a{m}``
+        for each pair of fitted params, and the g(r) law (``gr_alpha`` .. ``gr_r0``).
+        ``predict`` and ``propagate`` use them, so predicted uncertainties include
+        the non-grav params and their correlation with the state.
         Cartesian engine only; params weakly constrained on short arcs are reported
         as NaN (issue #351).
     nongrav_auto_thresholds : NongravAutoThresholds, optional
