@@ -17,6 +17,7 @@ from layup.routines import (
     Observation,
     gauss,
     get_ephem,
+    residuals_at_state,
     run_bk_iod,
     run_bk_native_fit,
     run_from_vector_with_initial_guess,
@@ -1969,6 +1970,47 @@ def _update_mahalanobis(prior_fit, updated_fit):
         return np.inf
 
 
+def _old_obs_chi2(ephem, fit, old_obs):
+    """Weighted chi^2 of the optical position residuals of ``old_obs`` at ``fit``'s
+    state, with the same diagonal weights as the fit (1/ra_unc^2, 1/dec_unc^2).
+    Rate rows of streaks and radar rows are not included."""
+    rows = residuals_at_state(ephem, fit, old_obs, np.zeros((6, 6)))
+    chi2 = 0.0
+    for ob, r in zip(old_obs, rows):
+        if type(ob.observation_type).__name__ == "RadarObservation":
+            continue
+        chi2 += (r[0] / ob.ra_unc) ** 2 + (r[1] / ob.dec_unc) ** 2
+    return chi2
+
+
+def _old_obs_quadratic_excess(ephem, prior_fit, updated_fit, old_obs):
+    """How far the old observations' chi^2 at the updated state exceeds the
+    quadratic model of it that the update assumes.
+
+    The update replaces the old observations by the prior, i.e. by the quadratic
+    chi2_old(x) ~ chi2_old(x0) + (x - x0)^T P0^-1 (x - x0) about the prior state x0.
+    This returns chi2_old(x1) - [chi2_old(x0) + dx^T P0^-1 dx] at the updated state
+    x1. It is near zero when the quadratic model holds and large when it does not,
+    even when the move itself is small in prior standard deviations: on short arcs
+    the old observations' chi^2 can rise by hundreds while the Mahalanobis distance
+    of the move stays near sqrt(6). The cost is one residual pass over the old
+    observations at each of the two states, with no iterations."""
+    dx = np.array(updated_fit.state) - np.array(prior_fit.state)
+    P0 = np.array(list(prior_fit.cov)).reshape(6, 6)
+    try:
+        quad = float(dx @ np.linalg.solve(P0, dx))
+    except np.linalg.LinAlgError:
+        return np.inf
+    return _old_obs_chi2(ephem, updated_fit, old_obs) - (_old_obs_chi2(ephem, prior_fit, old_obs) + quad)
+
+
+def _rows_not_in(data, subset):
+    """Rows of ``data`` whose fit-relevant columns match no row of ``subset``."""
+    sub_keys = set(_obs_row_keys(subset, subset.dtype.names))
+    keys = _obs_row_keys(data, data.dtype.names)
+    return data[np.array([k not in sub_keys for k in keys], dtype=bool)]
+
+
 def sequential_update(
     prior,
     new_data,
@@ -1978,6 +2020,7 @@ def sequential_update(
     weight_data=False,
     debias_data=False,
     max_update_sigma=4.0,
+    max_chi2_excess=1.0,
     iter_max=100,
     primary_id_column_name="provID",
     conv_frac=0.0,
@@ -2010,6 +2053,14 @@ def sequential_update(
         Nonlinearity gate. If the update moves the state more than this many prior
         standard deviations (Mahalanobis), fall back to a full refit over
         ``all_data`` when provided, else flag the result (flag=8).
+    max_chi2_excess : float or None
+        Second nonlinearity gate, applied when ``all_data`` is given. The old
+        observations (``all_data`` minus ``new_data``) are evaluated at the prior
+        and updated states. If their chi^2 at the updated state exceeds the
+        quadratic prediction chi2_old(x0) + dx^T P0^-1 dx by more than this, the
+        update falls back to a full refit. This catches short-arc priors whose
+        chi^2 surface is far from quadratic, which the Mahalanobis gate misses.
+        None disables it.
     iter_max : int
         LM iteration cap.
 
@@ -2047,6 +2098,20 @@ def sequential_update(
         if fallback is not None:
             return fallback
         seq.flag = 8  # nonlinear update, no full-obs set supplied to refit
+        return seq
+
+    # Second gate: the old observations' chi^2 must follow the quadratic model the
+    # prior stands for. Needs the old observations, so only when all_data is given.
+    if max_chi2_excess is not None and all_data is not None:
+        old_rows = _rows_not_in(all_data, new_data)
+        if len(old_rows) > 0:
+            old_obs = _observations_for_update(
+                old_rows, cache_dir, weight_data, bias_dict, primary_id_column_name
+            )
+            if _old_obs_quadratic_excess(ephem, prior_fit, seq, old_obs) > max_chi2_excess:
+                fallback = _full_refit()
+                if fallback is not None:
+                    return fallback
     return seq
 
 
@@ -2120,6 +2185,7 @@ def incremental_orbitfit(
     weight_data=False,
     debias=False,
     max_update_sigma=4.0,
+    max_chi2_excess=1.0,
     iod="auto",
     engine="cartesian",
     num_workers=1,
@@ -2159,6 +2225,8 @@ def incremental_orbitfit(
         Veres (2017) weighting / MPC debiasing, as in ``orbitfit``.
     max_update_sigma : float
         Nonlinearity gate passed to :func:`sequential_update`.
+    max_chi2_excess : float or None
+        Old-observation chi^2 gate passed to :func:`sequential_update`.
 
     Returns
     -------
@@ -2202,6 +2270,7 @@ def incremental_orbitfit(
                     weight_data=weight_data,
                     debias_data=debias,
                     max_update_sigma=max_update_sigma,
+                    max_chi2_excess=max_chi2_excess,
                     primary_id_column_name=primary_id_column_name,
                     conv_frac=conv_frac,
                 )
