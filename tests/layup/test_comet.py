@@ -20,20 +20,22 @@ from layup.utilities.data_processing_utilities import layup_furnish_spiceypy
 
 
 def test_remove_spc(tmpdir):
-    "Read in data, pass it through _remove_spc and compare to expected data"
+    """_remove_spc removes only elliptic orbits whose perihelion lies beyond 250 au.
+
+    It used to remove every elliptic orbit with an osculating barycentric
+    semimajor axis below 250 au as well. That dropped 35 comets of the CODE
+    comparison sample, every one of which reaches 250 au on the way in and
+    matches the Catalogue's original 1/a to within one sigma.
+    """
     os.chdir(tmpdir)
-    data = CSVDataReader(
-        get_test_filepath("COM_LPCs_NEW.csv"), "csv", primary_id_column_name="ObjID"
-    ).read_rows()
+    data = CSVDataReader(get_test_filepath("code_LPCs.csv"), "csv", primary_id_column_name="ObjID").read_rows()
+    assert len(_remove_spc(data)) == len(data)
 
-    data = _remove_spc(data)
-    # Read in expected data
-    expected = CSVDataReader(
-        get_test_filepath("COM_LPCs_no_spc.csv"), "csv", primary_id_column_name="ObjID"
-    ).read_rows()
-
-    # Check that all of the LPCs are present
-    assert data["ObjID"].all() == expected["ObjID"].all()
+    far = data[:2].copy()
+    far["q"] = [300.0, 1.0]
+    far["e"] = [0.5, 0.5]  # the first is elliptic with q beyond 250 au
+    kept = _remove_spc(far)
+    assert list(kept["ObjID"]) == [far["ObjID"][1]]
 
 
 @pytest.mark.parametrize(
@@ -206,9 +208,11 @@ def test_apply_comet(tmpdir):
     # five. `dinv_ao` is published beside `inv_ao` precisely so that this
     # comparison can be made properly.
     #
-    # Measured over the full 334-comet catalogue: median 0.0042 sigma,
-    # 90th percentile 0.079. Two comets exceed six sigma and both are
-    # understood; see KNOWN_NONGRAV below.
+    # Over the full 369-comet sample every comet is within six sigma except
+    # the two in KNOWN_NONGRAV below. Nine rows (including those two) carry the
+    # Catalogue's version 3.4.0 preferred solution, inputs and original 1/a
+    # together, with C/2009 F4 and C/2010 U3 integrated with the Catalogue's
+    # own non-gravitational parameters.
     TOL_SIGMA = 6.0
     KNOWN_NONGRAV = {"C/2020 S4", "C/2007 Q3"}
 
@@ -222,12 +226,12 @@ def test_apply_comet(tmpdir):
             continue
         z.append(abs(delta) / sigma)
         if str(comet) in KNOWN_NONGRAV:
-            # Gravity-only integration of a comet with a real non-gravitational
-            # acceleration. Both are the smallest-perihelion objects in the
-            # sample; C/2020 S4 needs A1 = 7.6e-8 au/d^2, and JPL independently
-            # fits 6.34e-8 under the same distant-activity scaling. Excluded
-            # from the bound, not from the comparison -- see the test below,
-            # which asserts they remain discrepant.
+            # The Catalogue's preferred solutions for these two are ASYMMETRIC
+            # non-gravitational models (types CT and NT), with g(r) shifted in
+            # time about perihelion. ASSIST has no such shift, so they are
+            # integrated with gravity only. Excluded from the bound, not from
+            # the comparison -- see the test below, which asserts they remain
+            # discrepant.
             continue
         assert abs(delta) <= TOL_SIGMA * sigma, (
             f"{comet}: original 1/a differs from the CODE Catalogue by {delta:.3f} "
@@ -270,10 +274,13 @@ def test_comet_output(tmpdir):
     known_output_csv_reader = CSVDataReader(known_output_file, "csv", primary_id_column_name="ObjID")
     known_data = known_output_csv_reader.read_rows()
 
-    assert np.allclose(output_data["inv_ao"], known_data["inv_ao"])
-    assert np.allclose(output_data["ao_barycentric"], known_data["ao_barycentric"], rtol=2e-4)
-    assert np.allclose(output_data["d_ao"], known_data["d_ao"])
-    assert np.allclose(output_data["e_ao"], known_data["e_ao"])
+    # Comets that turn at aphelion short of 250 au are reported as NaN (39 of
+    # the demo set); those rows must stay NaN.
+    assert list(output_data["ObjID"]) == list(known_data["ObjID"])
+    assert np.allclose(output_data["inv_ao"], known_data["inv_ao"], equal_nan=True)
+    assert np.allclose(output_data["ao_barycentric"], known_data["ao_barycentric"], rtol=2e-4, equal_nan=True)
+    assert np.allclose(output_data["d_ao"], known_data["d_ao"], equal_nan=True)
+    assert np.allclose(output_data["e_ao"], known_data["e_ao"], equal_nan=True)
 
 
 # --- Ephemeris coverage guards: units (#563) --- #
@@ -347,12 +354,13 @@ def test_timeframe_constants_match_sim_t_units():
 def test_apply_comet_nongrav_comets_remain_discrepant(tmpdir):
     """The two comets excluded from the bound must stay discrepant (#508).
 
-    They are excluded because a gravity-only integration cannot reproduce a
-    comet with a real non-gravitational acceleration -- not because they are
-    inconvenient. If either ever agrees, the reason matters: it would mean
-    either that non-gravitational forces had been introduced into this path, or
-    that something had changed which makes the disagreement disappear for the
-    wrong reason. Both should be noticed rather than silently absorbed.
+    They are excluded because the Catalogue's preferred solutions for them use
+    asymmetric non-gravitational models that ASSIST cannot integrate, and they
+    are run with gravity only -- not because they are inconvenient. If either
+    ever agrees, the reason matters: it would mean either that asymmetric
+    non-gravitational laws had been introduced, or that something had changed
+    which makes the disagreement disappear for the wrong reason. Both should be
+    noticed rather than silently absorbed.
     """
     os.chdir(tmpdir)
 
@@ -380,7 +388,76 @@ def test_apply_comet_nongrav_comets_remain_discrepant(tmpdir):
         delta = float(output[i[0]]["inv_ao_CODE"]) - float(expected[j[0]]["inv_ao"])
         sigma = float(expected[j[0]]["dinv_ao"])
         assert abs(delta) > 6.0 * sigma, (
-            f"{comet} now agrees to {abs(delta) / sigma:.1f} sigma. If non-gravitational "
-            f"forces were added to this path, move it out of KNOWN_NONGRAV and tighten "
+            f"{comet} now agrees to {abs(delta) / sigma:.1f} sigma. If asymmetric "
+            f"non-gravitational laws were added, move it out of KNOWN_NONGRAV and tighten "
             f"the bound; if not, find out why the disagreement went away."
         )
+
+
+class _CometArgs:
+    primary_id_column_name = "ObjID"
+    n = 1
+    chunk = 10000
+    ar_data_file_path = None
+    force = True
+    code_format = True
+
+
+def test_apply_comet_nongrav(tmpdir):
+    """Non-gravitational amplitudes and g(r) law reproduce the CODE Catalogue.
+
+    C/2009 F4 and C/2010 U3 carry the Catalogue's preferred non-gravitational
+    solutions (type NC: symmetric CO-like law, alpha 0.01, m -2, n 3, k -2.6,
+    r0 10 au). With their A1-A3 the integration matches the Catalogue's
+    original 1/a to a few hundredths of its sigma; with gravity only it misses
+    by 12.7 and 6.5 sigma.
+    """
+    os.chdir(tmpdir)
+    data = CSVDataReader(get_test_filepath("code_LPCs.csv"), "csv", primary_id_column_name="ObjID").read_rows()
+    expected = CSVDataReader(
+        get_test_filepath("code_LPCs_originals.csv"), "csv", primary_id_column_name="ObjID"
+    ).read_rows()
+    names = ["C/2009 F4", "C/2010 U3"]
+    data = data[np.isin(data["ObjID"], names)]
+    assert len(data) == 2 and np.all(data["A1"] != 0)
+
+    aux = LayupConfigs().auxiliary
+    with_ng = _apply_comet(data, _CometArgs(), aux, primary_id_column_name="ObjID")
+    grav = data.copy()
+    grav["A1"] = grav["A2"] = grav["A3"] = 0.0
+    without = _apply_comet(grav, _CometArgs(), aux, primary_id_column_name="ObjID")
+
+    for comet in names:
+        ref = expected[expected["ObjID"] == comet][0]
+        sigma = float(ref["dinv_ao"])
+        d_ng = float(with_ng[with_ng["ObjID"] == comet][0]["inv_ao_CODE"]) - float(ref["inv_ao"])
+        d_grav = float(without[without["ObjID"] == comet][0]["inv_ao_CODE"]) - float(ref["inv_ao"])
+        assert abs(d_ng) < 0.2 * sigma, f"{comet}: {d_ng:.3f} with non-gravs, sigma {sigma}"
+        assert abs(d_grav) > 5.0 * sigma, f"{comet}: gravity only now agrees ({d_grav:.3f})"
+
+
+def test_apply_comet_partial_gofr_is_an_error(tmpdir):
+    "A g(r) law must be given in full or not at all."
+    os.chdir(tmpdir)
+    data = CSVDataReader(get_test_filepath("code_LPCs.csv"), "csv", primary_id_column_name="ObjID").read_rows()
+    data = data[data["ObjID"] == "C/2009 F4"].copy()
+    data["r0"] = np.nan
+    with pytest.raises(ValueError, match="g\\(r\\) parameters"):
+        _apply_comet(data, _CometArgs(), LayupConfigs().auxiliary, primary_id_column_name="ObjID")
+
+
+def test_apply_comet_never_reaching_reference_is_nan(tmpdir):
+    """A comet that turns at aphelion short of 250 au has no original orbit.
+
+    It used to be reported with the elements at its aphelion. q = 1 au and
+    e = 0.98 give an aphelion near 99 au.
+    """
+    os.chdir(tmpdir)
+    data = CSVDataReader(get_test_filepath("code_LPCs.csv"), "csv", primary_id_column_name="ObjID").read_rows()
+    data = data[:1].copy()
+    data["ObjID"] = "TEST Q99"
+    data["q"] = 1.0
+    data["e"] = 0.98
+    data["A1"] = data["A2"] = data["A3"] = 0.0
+    out = _apply_comet(data, _CometArgs(), LayupConfigs().auxiliary, primary_id_column_name="ObjID")
+    assert np.isnan(out["inv_ao_CODE"][0]) and np.isnan(out["d_ao"][0])

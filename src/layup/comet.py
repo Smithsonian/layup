@@ -7,6 +7,7 @@ import pandas as pd
 import rebound, assist
 from sorcha.ephemeris.simulation_setup import create_assist_ephemeris, generate_simulations
 
+from layup.constants import MARSDEN_1973_GOFR
 from layup.convert import get_output_column_names_and_types, convert
 from layup.utilities.file_io import CSVDataReader, HDF5DataReader
 from layup.utilities.file_io.file_output import write_csv, write_hdf5
@@ -44,6 +45,23 @@ ASSIST_TIMEFRAME_MIN_J2000_DAYS = -163545
 # module marches each comet out to this distance.
 REFERENCE_DISTANCE_AU = 250.0
 
+# Optional non-gravitational inputs, one value per comet. ``A1``, ``A2`` and
+# ``A3`` are the radial, transverse and normal amplitudes in au/d^2. The g(r)
+# law takes ASSIST's parameterization
+#
+#     g(r) = alpha * (r/r0)^-nm * (1 + (r/r0)^nn)^-nk
+#
+# and its five parameters may be given per comet in the columns below. When
+# the amplitudes are given without a law, the standard water-ice law of
+# Marsden, Sekanina & Yeomans (1973) is used. A comet whose amplitudes are
+# missing, NaN, or all zero is integrated with gravity only, exactly as before.
+#
+# Only symmetric laws are supported: ASSIST has no time offset of g(r) about
+# perihelion (the DT of asymmetric solutions such as the CODE Catalogue's CT
+# and NT types).
+NONGRAV_COLUMNS = ("A1", "A2", "A3")
+GOFR_COLUMNS = ("alpha", "nm", "nn", "nk", "r0")
+
 logger = logging.getLogger(__name__)
 
 INPUT_READERS = {
@@ -54,7 +72,17 @@ INPUT_READERS = {
 
 def _remove_spc(data):
     """
-    Removes Short Period Comets (SPCs) from the input data
+    Removes comets that cannot have an original orbit at the reference distance.
+
+    Only an elliptic orbit whose perihelion already lies beyond
+    ``REFERENCE_DISTANCE_AU`` is removed here. An earlier version also removed
+    every elliptic orbit whose osculating barycentric semimajor axis was below
+    that distance. That test does not decide whether a comet reaches it: near
+    perihelion the osculating barycentric orbit is not the orbit the comet came
+    in on, and all 35 comets of the CODE comparison sample that it removed do
+    reach 250 au on the way in. Whether a comet reaches the reference distance
+    is now decided by the integration, and one that turns at aphelion short of
+    it is reported as NaN.
 
     Parameters
     ----------
@@ -78,8 +106,7 @@ def _remove_spc(data):
     to_delete = []
     for i in range(len(data_BCOM)):
         if data_BCOM["e"][i] < 1:
-            a = data_BCOM["q"][i] / (1 - data_BCOM["e"][i])
-            if np.isinf(a) or a < REFERENCE_DISTANCE_AU or data_BCOM["q"][i] > REFERENCE_DISTANCE_AU:
+            if data_BCOM["q"][i] > REFERENCE_DISTANCE_AU:
                 to_delete.append(i)
     data = np.delete(data, to_delete)
 
@@ -184,6 +211,56 @@ def _direction_of_integration(sim, ex, step, ephem, Mtot, include_assist=True):
     return dt, oi, of
 
 
+def _nongrav_parameters(row):
+    """
+    The non-gravitational amplitudes and g(r) law of one comet, or None.
+
+    Parameters
+    ----------
+    row : pandas Series
+        One comet's input row.
+
+    Returns
+    -------
+    None, or a tuple (amplitudes, law): the three amplitudes in au/d^2 and the
+    ``[alpha, nm, nn, nk, r0]`` law. None when the comet carries no
+    non-gravitational amplitude, so that it is integrated with gravity only.
+    """
+    if not all(c in row.index for c in NONGRAV_COLUMNS):
+        return None
+    amps = np.array([row[c] for c in NONGRAV_COLUMNS], dtype=float)
+    amps = np.where(np.isnan(amps), 0.0, amps)
+    if not np.any(amps):
+        return None
+    law = MARSDEN_1973_GOFR
+    if all(c in row.index for c in GOFR_COLUMNS):
+        given = np.array([row[c] for c in GOFR_COLUMNS], dtype=float)
+        if np.all(np.isfinite(given)):
+            law = tuple(given)
+        elif np.any(np.isfinite(given)):
+            raise ValueError(
+                f"{row.name}: give all five g(r) parameters {GOFR_COLUMNS} or none of them, not {given}"
+            )
+    return amps, law
+
+
+def _set_nongrav(ex, params):
+    """Switch on ASSIST's non-gravitational force for the comet in ``ex``."""
+    amps, law = params
+    ex.forces = ex.forces + ["NON_GRAVITATIONAL"]
+    for name, value in zip(("alpha", "nm", "nn", "nk", "r0"), law):
+        setattr(ex, name, float(value))
+    # One real particle and no variational particles: three entries.
+    ex.particle_params = np.array(amps, dtype=float)
+
+
+def _reached_reference(dt, of):
+    """Whether an integration in direction ``dt`` ended at the reference distance."""
+    if dt > 0:
+        return of.d <= REFERENCE_DISTANCE_AU
+    return of.d >= REFERENCE_DISTANCE_AU
+
+
 def _apply_comet(data, args, aux=None, cache_dir=None, primary_id_column_name=None):
     """
     Determines original orbit for comets
@@ -224,6 +301,9 @@ def _apply_comet(data, args, aux=None, cache_dir=None, primary_id_column_name=No
 
         sim = sim_dict[comet]["sim"]
         ex = sim_dict[comet]["ex"]
+        ng = _nongrav_parameters(orbit_df.loc[comet])
+        if ng is not None:
+            _set_nongrav(ex, ng)
 
         dt, oi, of = _direction_of_integration(
             sim, ex, step, ephem, Mtot
@@ -238,9 +318,23 @@ def _apply_comet(data, args, aux=None, cache_dir=None, primary_id_column_name=No
                 oi, of, sim = _assist_integrate(sim, ex, dt, ephem, Mtot, include_assist=True)
 
         if sim.t >= ASSIST_TIMEFRAME_MAX_J2000_DAYS or sim.t <= ASSIST_TIMEFRAME_MIN_J2000_DAYS:
+            if ng is not None:
+                # The pure-REBOUND continuation below has no non-gravitational
+                # force; a gravity-only answer would be silently wrong.
+                logger.warning(
+                    f"{comet} has exceeded the timeframe of the ASSIST Ephemeris; its "
+                    "non-gravitational force cannot be carried into the REBOUND-only "
+                    "continuation, so no original orbit is reported"
+                )
+                continue
             # If comet goes outside assist timeframe, continue the simulation in pure rebound
             rebound_only.append(comet)
             logger.warning(f"{comet} has exceeded the timeframe of the ASSIST Ephemeris")
+        elif not _reached_reference(dt, of):
+            logger.warning(
+                f"{comet} turns at {of.d:.1f} au without reaching {REFERENCE_DISTANCE_AU} au; "
+                "no original orbit is reported"
+            )
         else:
             output[comet] = (1 / of.a, of.a, of.d, of.e)
 
@@ -268,7 +362,13 @@ def _apply_comet(data, args, aux=None, cache_dir=None, primary_id_column_name=No
         else:
             while of.d < REFERENCE_DISTANCE_AU and oi.d < of.d:
                 oi, of, sim = _assist_integrate(sim, ex, dt, ephem, Mtot, include_assist=False)
-        output[comet] = (1 / of.a, of.a, of.d, of.e)
+        if _reached_reference(dt, of):
+            output[comet] = (1 / of.a, of.a, of.d, of.e)
+        else:
+            logger.warning(
+                f"{comet} turns at {of.d:.1f} au without reaching {REFERENCE_DISTANCE_AU} au; "
+                "no original orbit is reported"
+            )
 
     # turn output into an array
     output = np.array(
@@ -405,12 +505,16 @@ def comet_cli(
         # Read the chunk of data
         chunk_data = full_reader.read_rows(block_start=chunk_start, block_size=chunk_end - chunk_start)
         if get_format(chunk_data) != "COM":
+            keep = [
+                (c, "f8") for c in NONGRAV_COLUMNS + GOFR_COLUMNS if c in chunk_data.dtype.names
+            ]
             chunk_data = convert(
                 chunk_data,
                 convert_to="COM",
                 num_workers=num_workers,
                 cache_dir=cache_dir,
                 primary_id_column_name=primary_id_column_name,
+                extra_cols_to_keep=keep,
             )
         # Parallelize conversion of this chunk of data.
         comet_data = comet(

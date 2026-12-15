@@ -14,7 +14,13 @@ def main():
     parser = LayupArgumentParser(
         prog="layup comet",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
-        description="Determines original orbit for comets",
+        description=(
+            "Determines original orbit for comets: the barycentric orbit where each comet "
+            "is 250 au from the barycenter, before it entered the planetary region. "
+            "Optional input columns A1, A2, A3 (au/d^2) add a non-gravitational force, with "
+            "the g(r) law given by the columns alpha, nm, nn, nk, r0 (all five, or none for "
+            "the standard water-ice law). A comet that does not reach 250 au is reported as NaN."
+        ),
     )
 
     positionals = parser.add_argument_group("Positional arguments")
