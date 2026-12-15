@@ -115,6 +115,7 @@ FitResult run_bk_native_fit(
     double pred = 0.0;
     double gain_gn_acc = HUGE_VAL; // g^T N^-1 g at the accepted state
     int n_rej = 0;                 // consecutive rejections there (stall exit, as in orbit_fit.cpp)
+    double nu = 2.0;               // Nielsen growth factor, as in orbit_fit.cpp
 
     size_t iters;
     for (iters = 0; iters < iter_max; iters++)
@@ -185,7 +186,14 @@ FitResult run_bk_native_fit(
 
         if (accept)
         {
-            lambda *= 0.5;
+            if (have_accepted_step)
+            {
+                const double t = 2.0 * (chi2_acc - chi2_cur) / pred - 1.0;
+                lambda *= std::max(1.0 / 3.0, 1.0 - t * t * t);
+            }
+            else
+                lambda *= 0.5;
+            nu = 2.0;
             bk_acc = bk;
             chi2_acc = chi2_cur;
             C_data_acc = C_data;
@@ -196,7 +204,8 @@ FitResult run_bk_native_fit(
         }
         else
         {
-            lambda *= 2.0;
+            lambda *= nu;
+            nu *= 2.0;
             n_rej++;
             bk = bk_acc;
         }

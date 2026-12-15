@@ -1321,6 +1321,7 @@ namespace orbit_fit
         Eigen::MatrixXd grad;
         double gain_gn_acc = HUGE_VAL; // g^T N^-1 g at the accepted state
         int n_rej = 0;                 // consecutive rejections at that state
+        double nu = 2.0;               // Nielsen (1999) growth factor for lambda
 
         for (iters = 0; iters < iter_max; iters++)
         {
@@ -1379,7 +1380,22 @@ namespace orbit_fit
 
             if (accept)
             {
-                lambda *= 0.5;
+                // Nielsen's update: a step that did as well as predicted
+                // (rho near 1) cuts lambda by three, a marginal one barely
+                // changes it. The seed has no prediction and halves it.
+                if (have_accepted_step)
+                {
+                    const double rho = (obj_acc - obj) / pred;
+                    const double t = 2.0 * rho - 1.0;
+                    lambda *= std::max(1.0 / 3.0, 1.0 - t * t * t);
+                    // The step above was solved at half the old lambda; re-solve
+                    // it at the new one (no new integration).
+                    compute_dX(resid_vec, partials_vec, W, dX, C, chi2, grad, lambda, npar,
+                               prior_info, prior_info != nullptr ? &prior_dx : nullptr);
+                }
+                else
+                    lambda *= 0.5;
+                nu = 2.0;
                 p_acc = p0;
                 for (int i = 0; i < 3; i++)
                 {
@@ -1399,7 +1415,8 @@ namespace orbit_fit
             else
             {
                 // Return to the accepted state and re-solve with more damping.
-                lambda *= 2.0;
+                lambda *= nu;
+                nu *= 2.0;
                 n_rej++;
                 restore_accepted();
                 compute_dX(resid_acc, partials_acc, W, dX, C, chi2, grad, lambda, npar,
