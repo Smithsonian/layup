@@ -961,6 +961,19 @@ namespace orbit_fit
     // at a chi-square already fixed to ten digits.
     constexpr double CHI2_GAIN_TOL = 1e-6;
 
+    // Stall exit. At the noise floor of the integration and the partials, a fit
+    // can sit at its minimum while the undamped step there still predicts a
+    // decrease of a few times CHI2_GAIN_TOL that no trial can realise: every trial
+    // is rejected, lambda grows, and the loop used to run to iter_max and report
+    // a failure for a fit that had in fact converged (measured on the catalogue:
+    // chi-square equal to 3e-7, the state within 1e-8 au). After STALL_REJECTIONS
+    // consecutive rejections at one accepted state, that state is reported as
+    // converged when the decrease the undamped step predicts is below
+    // CHI2_STALL_TOL, a step of about 0.03 sigma. The same bound applies to a fit
+    // that reaches iter_max. A larger predicted decrease still ends in failure.
+    constexpr double CHI2_STALL_TOL = 1e-3;
+    constexpr int STALL_REJECTIONS = 6;
+
     int converged(const Eigen::MatrixXd &dX, double eps, double chi2,
                   const Eigen::MatrixXd *N = nullptr, double frac = 0.0)
     {
@@ -1306,6 +1319,8 @@ namespace orbit_fit
 
         double pred = 0.0; // reduction of the objective predicted for the trial step
         Eigen::MatrixXd grad;
+        double gain_gn_acc = HUGE_VAL; // g^T N^-1 g at the accepted state
+        int n_rej = 0;                 // consecutive rejections at that state
 
         for (iters = 0; iters < iter_max; iters++)
         {
@@ -1379,11 +1394,13 @@ namespace orbit_fit
                 C_acc = C;
                 scaled_ok = have_accepted_step; // not on the seed (#477 guard)
                 have_accepted_step = true;
+                n_rej = 0;
             }
             else
             {
                 // Return to the accepted state and re-solve with more damping.
                 lambda *= 2.0;
+                n_rej++;
                 restore_accepted();
                 compute_dX(resid_acc, partials_acc, W, dX, C, chi2, grad, lambda, npar,
                            prior_info, prior_info != nullptr ? &prior_dx_acc : nullptr);
@@ -1402,6 +1419,7 @@ namespace orbit_fit
                 compute_dX(resid_acc, partials_acc, W, dX_gn, C_gn, chi2_gn, grad_gn, 0.0, npar,
                            prior_info, prior_info != nullptr ? &prior_dx_acc : nullptr);
                 const double gain_gn = -(grad_gn.transpose() * dX_gn)(0, 0);
+                gain_gn_acc = std::isfinite(gain_gn) ? gain_gn : HUGE_VAL;
                 if (converged(dX_gn, eps, chi2d_acc, Nconv, conv_frac) ||
                     (std::isfinite(gain_gn) && gain_gn < CHI2_GAIN_TOL))
                 {
@@ -1410,10 +1428,20 @@ namespace orbit_fit
                 }
             }
 
+            else if (n_rej >= STALL_REJECTIONS && gain_gn_acc < CHI2_STALL_TOL)
+            {
+                flag = 0; // at the minimum to within the noise floor
+                break;
+            }
+
             // Take the trial step.
             pred = (dX.transpose() * (lambda * dX - grad))(0, 0);
             apply_step(dX);
         }
+        // A fit that reaches iter_max at a state whose undamped step predicts a
+        // negligible decrease is at its minimum: report it as converged.
+        if (flag != 0 && have_accepted_step && iters == iter_max && gain_gn_acc < CHI2_STALL_TOL)
+            flag = 0;
 
         // Report the last accepted iterate, whatever ended the loop: its state,
         // data chi-square, residuals, partials and undamped normal matrix agree.

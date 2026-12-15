@@ -113,6 +113,8 @@ FitResult run_bk_native_fit(
     Eigen::Matrix<double, 6, 1> grad_acc;
     Eigen::Matrix<double, 6, 1> dX;
     double pred = 0.0;
+    double gain_gn_acc = HUGE_VAL; // g^T N^-1 g at the accepted state
+    int n_rej = 0;                 // consecutive rejections there (stall exit, as in orbit_fit.cpp)
 
     size_t iters;
     for (iters = 0; iters < iter_max; iters++)
@@ -190,10 +192,12 @@ FitResult run_bk_native_fit(
             grad_acc = grad;
             C_no_lambda = C_data + P_prior;  // Hessian for the final covariance
             have_accepted_step = true;
+            n_rej = 0;
         }
         else
         {
             lambda *= 2.0;
+            n_rej++;
             bk = bk_acc;
         }
 
@@ -207,6 +211,7 @@ FitResult run_bk_native_fit(
             const Eigen::Matrix<double, 6, 1> gn =
                 (C_data_acc + P_prior).colPivHouseholderQr().solve(-grad_acc);
             const double gain_gn = -grad_acc.dot(gn);
+            gain_gn_acc = std::isfinite(gain_gn) ? gain_gn : HUGE_VAL;
             Eigen::MatrixXd gn_mat = gn;
             if (converged(gn_mat, eps, chi2_acc) ||
                 (std::isfinite(gain_gn) && gain_gn < CHI2_GAIN_TOL))
@@ -215,6 +220,12 @@ FitResult run_bk_native_fit(
                 result.csq = chi2_acc;
                 break;
             }
+        }
+        else if (n_rej >= STALL_REJECTIONS && gain_gn_acc < CHI2_STALL_TOL)
+        {
+            result.flag = 0;  // at the minimum to within the noise floor
+            result.csq = chi2_acc;
+            break;
         }
 
         // --- Take the trial step ---
@@ -229,6 +240,11 @@ FitResult run_bk_native_fit(
 
     // Report the last accepted state, whatever ended the loop.
     bk = bk_acc;
+    if (result.flag != 0 && have_accepted_step && iters == (size_t)iter_max && gain_gn_acc < CHI2_STALL_TOL)
+    {
+        result.flag = 0;  // reached iter_max at its minimum
+        result.csq = chi2_acc;
+    }
 
     result.niter = (int)iters;
 
