@@ -974,6 +974,27 @@ namespace orbit_fit
     constexpr double CHI2_STALL_TOL = 1e-3;
     constexpr int STALL_REJECTIONS = 6;
 
+    // How the LM loop ended, reported in FitResult.exit_reason.
+    enum LMExit
+    {
+        LM_EXIT_UNKNOWN = 0,
+        LM_EXIT_STEP = 1,           // undamped step below the step tolerance
+        LM_EXIT_GAIN = 2,           // g^T N^-1 g below CHI2_GAIN_TOL
+        LM_EXIT_STALL = 3,          // STALL_REJECTIONS rejections, g^T N^-1 g below CHI2_STALL_TOL
+        LM_EXIT_ITERMAX_AT_MIN = 4, // iter_max reached, g^T N^-1 g below CHI2_STALL_TOL
+        LM_EXIT_ITERMAX = 5,        // iter_max reached: not converged
+        LM_EXIT_SEED_NAN = 6,       // the seed could not be evaluated
+    };
+    // Exit record of the most recent LM loop on this thread, copied into the
+    // FitResult by the caller (the loop's own signature carries only the flag).
+    struct LMExitRecord
+    {
+        int reason = LM_EXIT_UNKNOWN;
+        double gain_gn = -1.0;
+        int n_rej = 0;
+    };
+    static thread_local LMExitRecord g_lm_exit;
+
     int converged(const Eigen::MatrixXd &dX, double eps, double chi2,
                   const Eigen::MatrixXd *N = nullptr, double frac = 0.0)
     {
@@ -1321,6 +1342,7 @@ namespace orbit_fit
         Eigen::MatrixXd grad;
         double gain_gn_acc = HUGE_VAL; // g^T N^-1 g at the accepted state
         int n_rej = 0;                 // consecutive rejections at that state
+        g_lm_exit = LMExitRecord();
 
         for (iters = 0; iters < iter_max; iters++)
         {
@@ -1368,6 +1390,7 @@ namespace orbit_fit
                 {
                     // The seed itself cannot be evaluated: report failure.
                     chi2_final = chi2_d;
+                    g_lm_exit.reason = LM_EXIT_SEED_NAN;
                     break;
                 }
                 accept = true;
@@ -1420,10 +1443,11 @@ namespace orbit_fit
                            prior_info, prior_info != nullptr ? &prior_dx_acc : nullptr);
                 const double gain_gn = -(grad_gn.transpose() * dX_gn)(0, 0);
                 gain_gn_acc = std::isfinite(gain_gn) ? gain_gn : HUGE_VAL;
-                if (converged(dX_gn, eps, chi2d_acc, Nconv, conv_frac) ||
-                    (std::isfinite(gain_gn) && gain_gn < CHI2_GAIN_TOL))
+                const bool step_ok = converged(dX_gn, eps, chi2d_acc, Nconv, conv_frac);
+                if (step_ok || (std::isfinite(gain_gn) && gain_gn < CHI2_GAIN_TOL))
                 {
                     flag = 0;
+                    g_lm_exit.reason = step_ok ? LM_EXIT_STEP : LM_EXIT_GAIN;
                     break;
                 }
             }
@@ -1431,6 +1455,7 @@ namespace orbit_fit
             else if (n_rej >= STALL_REJECTIONS && gain_gn_acc < CHI2_STALL_TOL)
             {
                 flag = 0; // at the minimum to within the noise floor
+                g_lm_exit.reason = LM_EXIT_STALL;
                 break;
             }
 
@@ -1441,7 +1466,14 @@ namespace orbit_fit
         // A fit that reaches iter_max at a state whose undamped step predicts a
         // negligible decrease is at its minimum: report it as converged.
         if (flag != 0 && have_accepted_step && iters == iter_max && gain_gn_acc < CHI2_STALL_TOL)
+        {
             flag = 0;
+            g_lm_exit.reason = LM_EXIT_ITERMAX_AT_MIN;
+        }
+        else if (flag != 0 && iters == iter_max)
+            g_lm_exit.reason = LM_EXIT_ITERMAX;
+        g_lm_exit.gain_gn = std::isfinite(gain_gn_acc) && gain_gn_acc != HUGE_VAL ? gain_gn_acc : -1.0;
+        g_lm_exit.n_rej = n_rej;
 
         // Report the last accepted iterate, whatever ended the loop: its state,
         // data chi-square, residuals, partials and undamped normal matrix agree.
@@ -1691,6 +1723,9 @@ namespace orbit_fit
         result.csq = chi2_final;
         result.ndof = dof;
         result.niter = iters;
+        result.exit_reason = g_lm_exit.reason;
+        result.gain_gn = g_lm_exit.gain_gn;
+        result.n_rej = g_lm_exit.n_rej;
         result.state[0] = p1.x;
         result.state[1] = p1.y;
         result.state[2] = p1.z;
@@ -1819,6 +1854,9 @@ namespace orbit_fit
         // so the data-only chi-square is assessed over the new-obs rows.
         result.ndof = total_residual_rows(new_detections);
         result.niter = iters;
+        result.exit_reason = g_lm_exit.reason;
+        result.gain_gn = g_lm_exit.gain_gn;
+        result.n_rej = g_lm_exit.n_rej;
         result.state[0] = p1.x;
         result.state[1] = p1.y;
         result.state[2] = p1.z;

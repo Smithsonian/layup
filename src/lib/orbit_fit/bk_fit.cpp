@@ -175,7 +175,10 @@ FitResult run_bk_native_fit(
         if (!have_accepted_step)
         {
             if (std::isnan(chi2_cur))
+            {
+                result.exit_reason = LM_EXIT_SEED_NAN;
                 break;  // the seed cannot be evaluated: flag stays nonzero
+            }
             accept = true;
         }
         else
@@ -213,10 +216,11 @@ FitResult run_bk_native_fit(
             const double gain_gn = -grad_acc.dot(gn);
             gain_gn_acc = std::isfinite(gain_gn) ? gain_gn : HUGE_VAL;
             Eigen::MatrixXd gn_mat = gn;
-            if (converged(gn_mat, eps, chi2_acc) ||
-                (std::isfinite(gain_gn) && gain_gn < CHI2_GAIN_TOL))
+            const bool step_ok = converged(gn_mat, eps, chi2_acc);
+            if (step_ok || (std::isfinite(gain_gn) && gain_gn < CHI2_GAIN_TOL))
             {
                 result.flag = 0;
+                result.exit_reason = step_ok ? LM_EXIT_STEP : LM_EXIT_GAIN;
                 result.csq = chi2_acc;
                 break;
             }
@@ -224,6 +228,7 @@ FitResult run_bk_native_fit(
         else if (n_rej >= STALL_REJECTIONS && gain_gn_acc < CHI2_STALL_TOL)
         {
             result.flag = 0;  // at the minimum to within the noise floor
+            result.exit_reason = LM_EXIT_STALL;
             result.csq = chi2_acc;
             break;
         }
@@ -243,8 +248,13 @@ FitResult run_bk_native_fit(
     if (result.flag != 0 && have_accepted_step && iters == (size_t)iter_max && gain_gn_acc < CHI2_STALL_TOL)
     {
         result.flag = 0;  // reached iter_max at its minimum
+        result.exit_reason = LM_EXIT_ITERMAX_AT_MIN;
         result.csq = chi2_acc;
     }
+    else if (result.flag != 0 && iters == (size_t)iter_max)
+        result.exit_reason = LM_EXIT_ITERMAX;
+    result.gain_gn = (std::isfinite(gain_gn_acc) && gain_gn_acc != HUGE_VAL) ? gain_gn_acc : -1.0;
+    result.n_rej = n_rej;
 
     result.niter = (int)iters;
 
