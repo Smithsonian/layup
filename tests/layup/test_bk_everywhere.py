@@ -124,6 +124,11 @@ def test_engine_sweep_well_arced_cases(case_name):
 
     assert cart_res.flag == 0, f"[{case_name}] Cartesian flag={cart_res.flag}"
     assert bk_res.flag == 0, f"[{case_name}] BK flag={bk_res.flag}"
+    # Both engines say how they converged (1 step, 2 chi-square gain, 3 stall,
+    # 4 iteration limit at a minimum), with the gain at the reported state.
+    for res in (cart_res, bk_res):
+        assert res.exit_reason in (1, 2, 3, 4), f"[{case_name}] exit_reason={res.exit_reason}"
+        assert res.gain_gn >= 0.0
 
     cart_drift = np.linalg.norm(np.asarray(cart_res.state)[:3] - truth[:3])
     bk_drift = np.linalg.norm(np.asarray(bk_res.state)[:3] - truth[:3])
@@ -163,6 +168,11 @@ def test_bk_beats_cartesian_on_short_arc_distant(case_name):
 
     assert cart_res.flag == 0, f"[{case_name}] Cartesian flag={cart_res.flag}"
     assert bk_res.flag == 0, f"[{case_name}] BK flag={bk_res.flag}"
+    # Both engines say how they converged (1 step, 2 chi-square gain, 3 stall,
+    # 4 iteration limit at a minimum), with the gain at the reported state.
+    for res in (cart_res, bk_res):
+        assert res.exit_reason in (1, 2, 3, 4), f"[{case_name}] exit_reason={res.exit_reason}"
+        assert res.gain_gn >= 0.0
 
     cart_drift = np.linalg.norm(np.asarray(cart_res.state)[:3] - truth[:3])
     bk_drift = np.linalg.norm(np.asarray(bk_res.state)[:3] - truth[:3])
@@ -252,6 +262,9 @@ def test_bk_native_ndof_zero_unconstrained_does_not_claim_convergence(case_name)
         f"a one-hour, three-observation arc has no minimum near the truth, "
         f"yet the fit returned flag {result.flag}"
     )
+    # It ran out of iterations, still predicting a real decrease.
+    assert result.exit_reason == 5
+    assert result.gain_gn >= 1e-3
 
 
 # ---------------------------------------------------------------------------
