@@ -19,6 +19,7 @@ from layup.routines import (
     get_ephem,
     run_bk_iod,
     run_bk_native_fit,
+    propagate_state,
     run_from_vector_with_initial_guess,
     run_sequential_update,
 )
@@ -1321,6 +1322,67 @@ def _warn_if_short_arc(jds, obj_id):
         )
 
 
+# Round-trip tolerance for reporting a warm-start fit at its guess epoch, in
+# units of the fit's own 1-sigma per state component. A round trip of 0.01 sigma
+# changes chi-square by about 1e-4, far below anything that matters.
+_EPOCH_ROUNDTRIP_SIGMA = 1e-2
+
+
+def _warm_start_fit(ephem, guess, observations, fit_epoch="auto", conv_frac=0.0):
+    """Fit from an initial guess, at an epoch inside the observed arc.
+
+    A warm start inherits the epoch of its initial guess, which is often a
+    catalogue epoch far from the observations. There the problem is badly
+    conditioned: the fit makes slow progress down a long curved valley and can
+    reach the iteration limit well short of the minimum. With
+    ``fit_epoch="auto"`` and a guess epoch outside the observed arc, the guess is
+    propagated to the epoch of the middle observation, fitted there, and the
+    converged state and covariance are propagated back to the guess epoch.
+
+    The result is reported at the guess epoch only if that propagation is
+    faithful: the round trip arc -> guess epoch -> arc must return the fitted
+    state to within ``_EPOCH_ROUNDTRIP_SIGMA`` of its own uncertainty, in every
+    component. Otherwise it is reported at the arc epoch, which the
+    ``epochMJD_TDB`` column states. If the fit inside the arc does not converge,
+    the guess is fitted at its own epoch, as with ``fit_epoch="guess"``.
+    """
+    if fit_epoch not in ("auto", "guess"):
+        raise ValueError(f"fit_epoch must be 'auto' or 'guess', got {fit_epoch!r}")
+
+    times = sorted(o.epoch for o in observations)
+    outside = not (times[0] <= guess.epoch <= times[-1])
+    if fit_epoch == "guess" or not outside:
+        return run_from_vector_with_initial_guess(ephem, guess, observations, conv_frac=conv_frac)
+
+    t_arc = times[len(times) // 2]
+    seed, _ = propagate_state(ephem, guess, t_arc)
+    if seed.flag != 0:
+        logger.debug("Could not move the guess into the arc; fitting at the guess epoch.")
+        return run_from_vector_with_initial_guess(ephem, guess, observations, conv_frac=conv_frac)
+    seed.flag = 0  # the guess was converged (flag 0); propagation keeps that meaning
+
+    res = run_from_vector_with_initial_guess(ephem, seed, observations, conv_frac=conv_frac)
+    if res.flag != 0:
+        logger.debug("Fit inside the arc did not converge (flag %d); fitting at the guess epoch.", res.flag)
+        at_guess = run_from_vector_with_initial_guess(ephem, guess, observations, conv_frac=conv_frac)
+        return at_guess if at_guess.flag == 0 else res
+
+    back, _ = propagate_state(ephem, res, guess.epoch)
+    if back.flag == 0:
+        again, _ = propagate_state(ephem, back, res.epoch)
+        sig = np.sqrt(np.maximum([res.cov[i * 6 + i] for i in range(6)], 0.0))
+        err = np.abs(np.array(list(again.state)[:6]) - np.array(list(res.state)[:6]))
+        if again.flag == 0 and np.all(sig > 0) and np.all(err <= _EPOCH_ROUNDTRIP_SIGMA * sig):
+            return back
+    logger.info(
+        "Propagation from the arc to the guess epoch is not faithful; reporting the fit at the "
+        "arc epoch (MJD %.5f) instead of MJD %.5f.",
+        res.epoch - 2400000.5,
+        guess.epoch - 2400000.5,
+    )
+    return res
+
+
 def _orbitfit(
     data,
     cache_dir: str,
@@ -1337,6 +1399,7 @@ def _orbitfit(
     per_arc: bool = False,
     skip_unchanged: bool = False,
     conv_frac: float = 0.0,
+    fit_epoch: str = "auto",
 ):
     """This function will contain all of the calls to the c++ code that will
     calculate an orbit given a set of observations. Note that all observations
@@ -1370,6 +1433,13 @@ def _orbitfit(
         The IOD used to generate an initial guess orbit. Supports 'gauss'
         and 'auto'  (Gauss with BK-IOD fallback).
         Default is 'auto'.
+    fit_epoch : str
+        Where a warm start (``initial_guess``) is fitted. ``'auto'`` (default):
+        a guess whose epoch lies outside the observed arc is fitted at the
+        middle observation and reported at the guess epoch when the propagation
+        is faithful (see ``_warm_start_fit``). ``'guess'``: always fit at the
+        guess epoch. Not applied to non-gravitational fits, whose propagation
+        would need the non-gravitational parameters.
     """
     # Fitting non-gravitational params (issue #351) uses the joint state+nongrav
     # LM, which only the Cartesian engine supports; the BK-native engine assumes a
@@ -1595,8 +1665,14 @@ def _orbitfit(
                 res = do_other_fit(iod=iod.lower())
         else:
             guess_to_use = parse_fit_result(initial_guess)
-            res = run_from_vector_with_initial_guess(
-                get_ephem(kernels_loc), guess_to_use, observations, conv_frac=conv_frac
+            # The epoch move propagates gravity-only, so it is not used when
+            # non-gravitational parameters are fitted.
+            res = _warm_start_fit(
+                get_ephem(kernels_loc),
+                guess_to_use,
+                observations,
+                fit_epoch="guess" if (nongrav_mask or auto_nongrav) else fit_epoch,
+                conv_frac=conv_frac,
             )
             # This path does not run the staged pipeline, so there is no
             # intermediate state to have observed; report what the flag allows.
@@ -1743,6 +1819,7 @@ def orbitfit(
     skip_unchanged=False,
     configs=None,
     conv_frac=0.0,
+    fit_epoch="auto",
 ):
     """This is the function that you would call interactively. i.e. from a notebook
 
@@ -1814,6 +1891,14 @@ def orbitfit(
         re-fit, warm-started from the prior state when available. Default False (every
         object is fit). The output always carries the ``obs_hash``/``nobs_fit``
         columns so it can seed the next cycle.
+    fit_epoch : str
+        Where a warm start is fitted. ``'auto'`` (default): when the initial
+        guess's epoch lies outside the observed arc, the fit is done at the
+        middle observation, where it is well conditioned, and the result is
+        propagated back to the guess epoch if that propagation is faithful;
+        otherwise it is reported at the arc epoch (see ``epochMJD_TDB``).
+        ``'guess'``: always fit at the guess epoch. Non-gravitational fits
+        always use ``'guess'``.
     """
 
     # Incremental / steady-state pre-filter (issue #419). Before any per-obs
@@ -1871,6 +1956,7 @@ def orbitfit(
         per_arc=per_arc,
         skip_unchanged=skip_unchanged,
         conv_frac=conv_frac,
+        fit_epoch=fit_epoch,
     )
     # Re-attach objects carried forward unchanged by the #419 pre-filter.
     if carried_forward is not None and len(carried_forward):
