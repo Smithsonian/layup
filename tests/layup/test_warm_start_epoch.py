@@ -84,3 +84,13 @@ def test_bad_fit_epoch_value(far_guess):
     data, cold, guess, target = far_guess
     with pytest.raises(ValueError, match="fit_epoch"):
         orbitfit(data, cache_dir=None, initial_guess=guess, fit_epoch="middle")
+
+
+def test_cli_has_fit_epoch_flag():
+    import subprocess
+    import sys
+
+    out = subprocess.run(
+        [sys.executable, "-m", "layup_cmdline.orbitfit", "--help"], capture_output=True, text=True
+    ).stdout
+    assert "--fit-epoch {auto,guess}" in out

@@ -73,6 +73,21 @@ def main():
     )
     optional.add_argument("-g", "--guess", help="initial guess file", dest="g", required=False)
     optional.add_argument(
+        "--fit-epoch",
+        help=(
+            "Where a fit started from an initial guess (-g) is done. 'auto' (default): "
+            "if the guess epoch lies outside the observed arc, fit at the middle "
+            "observation, where the fit is well conditioned, and report the result at "
+            "the guess epoch when the propagation back is faithful (otherwise at the "
+            "arc epoch, as the epoch column states). 'guess': always fit at the guess "
+            "epoch. Non-gravitational fits always use 'guess'."
+        ),
+        dest="fit_epoch",
+        choices=["auto", "guess"],
+        default="auto",
+        required=False,
+    )
+    optional.add_argument(
         "-i",
         "--iod",
         help="IOD choice: 'auto' or 'gauss'. Auto runs Gauss with BK 5-parameter linear IOD as a fallback for any failed orbitfits",

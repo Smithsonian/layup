@@ -2367,6 +2367,7 @@ def orbitfit_cli(
         output_orbit_format = cli_args.output_orbit_format
         iod = cli_args.iod
         engine = getattr(cli_args, "engine", "cartesian")
+        fit_epoch = getattr(cli_args, "fit_epoch", "auto")
     else:
         cache_dir = None
         debias = False
@@ -2375,6 +2376,7 @@ def orbitfit_cli(
         output_orbit_format = "COM"  # Default output orbit format.
         iod = "auto"
         engine = "cartesian"
+        fit_epoch = "auto"
 
     _primary_id_column_name = cli_args.primary_id_column_name
 
@@ -2495,6 +2497,7 @@ def orbitfit_cli(
             iod=iod,
             engine=engine,
             configs=configs,
+            fit_epoch=fit_epoch,
         )
 
         # Convert the fit_orbits to the preferred output format
