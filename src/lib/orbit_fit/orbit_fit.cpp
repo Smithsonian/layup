@@ -17,6 +17,7 @@
 #include <random>
 #include <variant>
 #include <optional>
+#include <limits>
 
 #include "orbit_fit.h"
 #include "bk_basis.cpp"
@@ -801,24 +802,105 @@ namespace orbit_fit
         return out;
     }
 
-    // Consider having this accept Eigen matrices as
-    // input
-    void compute_dX(std::vector<residuals> &resid_vec,
-                    std::vector<partials> &partials_vec,
-                    Eigen::SparseMatrix<double> W,
-                    Eigen::MatrixXd &dX,
-                    Eigen::MatrixXd &C,
-                    Eigen::MatrixXd &chi2,
-                    Eigen::MatrixXd &grad,
-                    double lambda,
-                    int npar = 6,
-                    const Eigen::MatrixXd *prior_info = nullptr,
-                    const Eigen::VectorXd *prior_dx = nullptr)
-    {
 
+    // Rank check and covariance from the undamped weighted Jacobian at the solution.
+    //
+    // A is [ sqrt(W) B ; L^T ] (the prior rows only in a #419 sequential update), so
+    // A^T A is the normal matrix N. The covariance used to be N.inverse(). Forming N
+    // squares the 2-norm condition number of A, and nothing tested the rank, so an
+    // ill-posed fit (a single pair of positions, say) came back with a finite but
+    // indefinite covariance and flag 0.
+    //
+    // Here the parameters are scaled first: each column of A is divided by its
+    // 2-norm, so that au, au/day and au/day^2 columns are compared on the same
+    // footing. A column-pivoting QR of the scaled matrix, A D^-1 P = Q R, then gives
+    //   - the numerical rank: the number of |R_ii| above RANK_RTOL * |R_00|, and
+    //   - the covariance  N^-1 = D^-1 P R^-1 R^-T P^T D^-1,
+    // which is symmetric positive semi-definite by construction and never forms N.
+    // The scaling matters for the rank decision and for the pivot order, which are
+    // not invariant under a change of units; the Householder step solve is.
+    //
+    // RANK_RTOL = 1e-10 marks a scaled Jacobian whose condition number exceeds
+    // 1e10, i.e. a scaled normal matrix past 1e20, beyond what double precision
+    // resolves (1/eps = 4.5e15). Real fits sit far below it: about 2e3 for (152563)
+    // 1992 BF with A2 fitted, and at most 2e6 for one-season arcs of distant TNOs.
+    constexpr double RANK_RTOL = 1e-10;
+    constexpr int FLAG_RANK_DEFICIENT = 11;  // matches layup.constants
+
+    struct JacobianCovariance
+    {
+        Eigen::MatrixXd cov;   // npar x npar, in the original (unscaled) units
+        int rank = 0;          // numerical rank of the scaled Jacobian
+        double rcond = 0.0;    // min |R_ii| / max |R_ii|, an estimate of 1/cond(A D^-1)
+        bool full_rank = false;
+    };
+
+    JacobianCovariance covariance_from_jacobian(const Eigen::MatrixXd &A)
+    {
+        const int n = (int)A.cols();
+        JacobianCovariance out;
+        out.cov = Eigen::MatrixXd::Constant(n, n, std::numeric_limits<double>::quiet_NaN());
+        if (n == 0 || !A.allFinite())
+            return out;
+
+        // Column scales. A zero column keeps scale 1; it is caught by the rank test.
+        Eigen::VectorXd d(n);
+        for (int j = 0; j < n; j++)
+        {
+            const double cn = A.col(j).norm();
+            d(j) = (cn > 0.0 && std::isfinite(cn)) ? cn : 1.0;
+        }
+        const Eigen::MatrixXd As = A * d.cwiseInverse().asDiagonal();
+
+        Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(As);
+        const int k = std::min<int>((int)As.rows(), n);
+        const Eigen::MatrixXd R = qr.matrixR().topLeftCorner(k, n).triangularView<Eigen::Upper>();
+        const double r0 = k > 0 ? std::abs(R(0, 0)) : 0.0;
+        int rank = 0;
+        double rmin = HUGE_VAL;
+        for (int i = 0; i < k; i++)
+        {
+            const double ri = std::abs(R(i, i));
+            rmin = std::min(rmin, ri);
+            if (r0 > 0.0 && ri > RANK_RTOL * r0)
+                rank++;
+        }
+        out.rank = rank;
+        out.rcond = (k == n && r0 > 0.0) ? rmin / r0 : 0.0;
+        out.full_rank = (rank == n);
+        if (k < n)
+            return out;  // fewer rows than parameters: no covariance
+
+        // N_s^-1 = P R^-1 R^-T P^T for the scaled problem, then undo the scaling.
+        const Eigen::MatrixXd Rn = R.topLeftCorner(n, n);
+        const Eigen::MatrixXd Rinv =
+            Rn.triangularView<Eigen::Upper>().solve(Eigen::MatrixXd::Identity(n, n));
+        const Eigen::MatrixXd Sp = Rinv * Rinv.transpose();
+        const Eigen::MatrixXd P = qr.colsPermutation();
+        Eigen::MatrixXd S = P * Sp * P.transpose();
+        S = 0.5 * (S + S.transpose());
+        const Eigen::VectorXd dinv = d.cwiseInverse();
+        out.cov = dinv.asDiagonal() * S * dinv.asDiagonal();
+        return out;
+    }
+
+    // The undamped weighted Jacobian [ sqrt(W) B ; L^T ] for covariance_from_jacobian.
+    Eigen::MatrixXd weighted_jacobian(std::vector<residuals> &resid_vec,
+                                      std::vector<partials> &partials_vec,
+                                      const Eigen::SparseMatrix<double> &W,
+                                      int npar,
+                                      const Eigen::MatrixXd *prior_info);
+
+    // Design matrix B (rows x npar) and residual vector, in the row order the
+    // weight matrix uses: 2 rows per astrometric observation, 4 per streak,
+    // and 1-2 per radar observation.
+    void assemble_design(std::vector<residuals> &resid_vec,
+                         std::vector<partials> &partials_vec,
+                         int npar,
+                         Eigen::MatrixXd &B,
+                         Eigen::MatrixXd &resid_v)
+    {
         const int mlength = (int)partials_vec.size();
-        Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic> B;
-        Eigen::MatrixXd eye = MatrixXd::Identity(npar, npar);
 
         // Each observation contributes n_resid rows (2 for astrometry, 4 for a
         // streak: ra/dec position + ra/dec rate). Lay them out with a per-obs
@@ -832,7 +914,7 @@ namespace orbit_fit
         }
 
         B.resize(total_rows, npar);
-        Eigen::MatrixXd resid_v(total_rows, 1);
+        resid_v.resize(total_rows, 1);
         for (size_t i = 0; i < partials_vec.size(); i++)
         {
             const int r0 = row_off[i];
@@ -879,6 +961,29 @@ namespace orbit_fit
                 resid_v(r0 + 3) = resid_vec[i].dec_rate_resid;
             }
         }
+
+    }
+
+    // Consider having this accept Eigen matrices as
+    // input
+    void compute_dX(std::vector<residuals> &resid_vec,
+                    std::vector<partials> &partials_vec,
+                    Eigen::SparseMatrix<double> W,
+                    Eigen::MatrixXd &dX,
+                    Eigen::MatrixXd &C,
+                    Eigen::MatrixXd &chi2,
+                    Eigen::MatrixXd &grad,
+                    double lambda,
+                    int npar = 6,
+                    const Eigen::MatrixXd *prior_info = nullptr,
+                    const Eigen::VectorXd *prior_dx = nullptr)
+    {
+
+        Eigen::MatrixXd B;
+        Eigen::MatrixXd resid_v;
+        assemble_design(resid_vec, partials_vec, npar, B, resid_v);
+        const int total_rows = (int)B.rows();
+        Eigen::MatrixXd eye = MatrixXd::Identity(npar, npar);
 
         Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic> Bt = B.transpose();
         // Undamped normal matrix. It is still wanted for the covariance and for
@@ -940,6 +1045,28 @@ namespace orbit_fit
         chi2 = resid_v.transpose() * W * resid_v;
     }
 
+
+
+    Eigen::MatrixXd weighted_jacobian(std::vector<residuals> &resid_vec,
+                                      std::vector<partials> &partials_vec,
+                                      const Eigen::SparseMatrix<double> &W,
+                                      int npar,
+                                      const Eigen::MatrixXd *prior_info)
+    {
+        Eigen::MatrixXd B, resid_v;
+        assemble_design(resid_vec, partials_vec, npar, B, resid_v);
+        const int total_rows = (int)B.rows();
+        const int n_prior = (prior_info != nullptr) ? npar : 0;
+        Eigen::MatrixXd A(total_rows + n_prior, npar);
+        for (int i = 0; i < total_rows; i++)
+            A.row(i) = std::sqrt(W.coeff(i, i)) * B.row(i);
+        if (prior_info != nullptr)
+        {
+            Eigen::MatrixXd L = Eigen::LLT<Eigen::MatrixXd>(*prior_info).matrixL();
+            A.bottomRows(npar) = L.transpose();
+        }
+        return A;
+    }
 
     // Issue #477: the convergence test below compares each parameter step against the SAME
     // absolute `eps`, so it is not invariant under reparameterisation and it demands more
@@ -1501,7 +1628,26 @@ namespace orbit_fit
             flag = 2;
         }
 
-        cov = C.inverse();
+        // Covariance and rank check from a scaled, column-pivoting QR of the
+        // undamped weighted Jacobian at the reported state (see
+        // covariance_from_jacobian), rather than from C.inverse(). A converged fit
+        // whose scaled Jacobian is rank deficient is reported as flag 11: the data
+        // do not determine every parameter, and the covariance is not usable.
+        if (have_accepted_step)
+        {
+            const Eigen::MatrixXd A_w =
+                weighted_jacobian(resid_vec, partials_vec, W, npar, prior_info);
+            const JacobianCovariance jc = covariance_from_jacobian(A_w);
+            cov = jc.cov;
+            if (!jc.full_rank && flag == 0)
+            {
+                flag = FLAG_RANK_DEFICIENT;
+            }
+        }
+        else
+        {
+            cov = C.inverse();
+        }
 
         // Degeneracy guard for the non-grav fit (issue #351). Report the fit as
         // weakly constrained (flag = 6), so the driver falls back to the
