@@ -78,7 +78,7 @@ def main():
             "Where a fit started from an initial guess (-g) is done. 'auto' (default): "
             "if the guess epoch lies outside the observed arc, fit at the middle "
             "observation, where the fit is well conditioned, and report the result at "
-            "the guess epoch when the propagation back is faithful (otherwise at the "
+            "the guess epoch when the orbit there fits the observations as well (otherwise at the "
             "arc epoch, as the epoch column states). 'guess': always fit at the guess "
             "epoch. Non-gravitational fits always use 'guess'."
         ),

@@ -71,6 +71,8 @@ def test_auto_moves_the_fit_into_the_arc(far_guess, monkeypatch):
         return g
 
     monkeypatch.setattr(of, "run_from_vector_with_initial_guess", fake_fit)
+    # Equal chi-square at both epochs: the fit is reported at the guess epoch.
+    monkeypatch.setattr(of, "_astrometric_chi2", lambda ephem, fit, obs: 100.0)
     g = parse_fit_result(guess)
     out = of._warm_start_fit(ephem, g, observations, fit_epoch="auto")
     assert epochs == [jds[len(jds) // 2]]  # fitted at the middle observation
@@ -78,6 +80,56 @@ def test_auto_moves_the_fit_into_the_arc(far_guess, monkeypatch):
     epochs.clear()
     of._warm_start_fit(ephem, g, observations, fit_epoch="guess")
     assert epochs == [g.epoch]
+
+
+@pytest.mark.parametrize(
+    "chi2_at_guess, at_guess_epoch",
+    [(100.05, True), (100.2, False), (None, False)],
+    ids=["within 1e-3", "beyond 1e-3", "cannot be checked"],
+)
+def test_epoch_move_needs_matching_chi2(far_guess, monkeypatch, chi2_at_guess, at_guess_epoch):
+    # The fit moves to the guess epoch only if the orbit there fits the
+    # observations as well as the fit inside the arc (chi-square within 1e-3).
+    from types import SimpleNamespace
+
+    import layup.orbitfit as of
+    from layup.routines import get_ephem
+    from layup.utilities.cache_location import default_cache_dir
+    from layup.utilities.data_processing_utilities import parse_fit_result
+    from layup.utilities.datetime_conversions import convert_tdb_date_to_julian_date
+
+    data, cold, guess, target = far_guess
+    ephem = get_ephem(str(default_cache_dir()))
+    jds = sorted(convert_tdb_date_to_julian_date(data["obsTime"]))
+    observations = [SimpleNamespace(epoch=t) for t in jds]
+    g = parse_fit_result(guess)
+    t_arc = jds[len(jds) // 2]
+
+    def fake_chi2(ephem, fit, obs):
+        if chi2_at_guess is None:
+            return None
+        return 100.0 if abs(fit.epoch - t_arc) < 1e-6 else chi2_at_guess
+
+    monkeypatch.setattr(of, "run_from_vector_with_initial_guess", lambda ephem, x, obs, **kw: x)
+    monkeypatch.setattr(of, "_astrometric_chi2", fake_chi2)
+    out = of._warm_start_fit(ephem, g, observations, fit_epoch="auto")
+    expected = g.epoch if at_guess_epoch else t_arc
+    assert out.epoch == pytest.approx(expected, abs=1e-9)
+
+
+def test_astrometric_chi2_matches_the_fit(far_guess):
+    # The helper uses the fit's own weights, so on the converged cold fit it
+    # reproduces the fitter's chi-square.
+    import layup.orbitfit as of
+    from layup.routines import get_ephem
+    from layup.utilities.cache_location import default_cache_dir
+    from layup.utilities.data_processing_utilities import parse_fit_result
+
+    data, cold, guess, target = far_guess
+    ephem = get_ephem(str(default_cache_dir()))
+    observations = of._observations_for_update(data, None)
+    fit = parse_fit_result(cold)
+    assert of._astrometric_chi2(ephem, fit, observations) == pytest.approx(cold[0]["csq"], rel=1e-6)
 
 
 def test_bad_fit_epoch_value(far_guess):

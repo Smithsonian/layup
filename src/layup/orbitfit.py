@@ -20,6 +20,7 @@ from layup.routines import (
     run_bk_iod,
     run_bk_native_fit,
     propagate_state,
+    residuals_at_state,
     run_from_vector_with_initial_guess,
     run_sequential_update,
 )
@@ -1322,10 +1323,28 @@ def _warn_if_short_arc(jds, obj_id):
         )
 
 
-# Round-trip tolerance for reporting a warm-start fit at its guess epoch, in
-# units of the fit's own 1-sigma per state component. A round trip of 0.01 sigma
-# changes chi-square by about 1e-4, far below anything that matters.
-_EPOCH_ROUNDTRIP_SIGMA = 1e-2
+# Tolerance for reporting a warm-start fit at its guess epoch: the orbit carried
+# there must fit the observations as well as it did inside the arc, with
+# chi-square equal to within this fraction. A round trip (arc -> guess epoch ->
+# arc) is not a sufficient test: an integration can retrace its own path to
+# 0.01 sigma while the state it passes through at the guess epoch fits the
+# observations much worse.
+_EPOCH_CHI2_REL = 1e-3
+
+
+def _astrometric_chi2(ephem, fit, observations):
+    """Chi-square of the orbit ``fit`` on ``observations``, at the fit's epoch.
+
+    Uses the fit's own weights (``ra_unc``, ``dec_unc``). Returns None if any
+    observation is not plain astrometry: ``residuals_at_state`` returns only the
+    two sky-plane residuals, so radar and streak-rate terms cannot be counted.
+    """
+    from layup.routines import AstrometryObservation
+
+    if not all(isinstance(o.observation_type, AstrometryObservation) for o in observations):
+        return None
+    rows = residuals_at_state(ephem, fit, list(observations), np.zeros((6, 6)))
+    return float(sum((r[0] / o.ra_unc) ** 2 + (r[1] / o.dec_unc) ** 2 for o, r in zip(observations, rows)))
 
 
 def _warm_start_fit(ephem, guess, observations, fit_epoch="auto", conv_frac=0.0):
@@ -1339,10 +1358,11 @@ def _warm_start_fit(ephem, guess, observations, fit_epoch="auto", conv_frac=0.0)
     propagated to the epoch of the middle observation, fitted there, and the
     converged state and covariance are propagated back to the guess epoch.
 
-    The result is reported at the guess epoch only if that propagation is
-    faithful: the round trip arc -> guess epoch -> arc must return the fitted
-    state to within ``_EPOCH_ROUNDTRIP_SIGMA`` of its own uncertainty, in every
-    component. Otherwise it is reported at the arc epoch, which the
+    The result is reported at the guess epoch only if the orbit carried there
+    fits the observations as well as the fit inside the arc: its chi-square must
+    equal the arc fit's to within ``_EPOCH_CHI2_REL``. Otherwise, and whenever
+    the observations include radar or streaks (whose chi-square terms cannot be
+    evaluated here), it is reported at the arc epoch, which the
     ``epochMJD_TDB`` column states. If the fit inside the arc does not converge,
     the guess is also fitted at its own epoch, as with ``fit_epoch="guess"``. That
     fit is returned if it converges. If it does not converge either, the fit
@@ -1382,14 +1402,15 @@ def _warm_start_fit(ephem, guess, observations, fit_epoch="auto", conv_frac=0.0)
 
     back, _ = propagate_state(ephem, res, guess.epoch)
     if back.flag == 0:
-        again, _ = propagate_state(ephem, back, res.epoch)
-        sig = np.sqrt(np.maximum([res.cov[i * 6 + i] for i in range(6)], 0.0))
-        err = np.abs(np.array(list(again.state)[:6]) - np.array(list(res.state)[:6]))
-        if again.flag == 0 and np.all(sig > 0) and np.all(err <= _EPOCH_ROUNDTRIP_SIGMA * sig):
-            return back
+        chi2_arc = _astrometric_chi2(ephem, res, observations)
+        if chi2_arc is not None:
+            chi2_back = _astrometric_chi2(ephem, back, observations)
+            if abs(chi2_back - chi2_arc) <= _EPOCH_CHI2_REL * max(chi2_arc, np.finfo(float).tiny):
+                return back
     logger.info(
-        "Propagation from the arc to the guess epoch is not faithful; reporting the fit at the "
-        "arc epoch (MJD %.5f) instead of MJD %.5f.",
+        "The orbit carried to the guess epoch does not fit the observations as well as the fit "
+        "inside the arc, or cannot be checked; reporting the fit at the arc epoch (MJD %.5f) "
+        "instead of MJD %.5f.",
         res.epoch - 2400000.5,
         guess.epoch - 2400000.5,
     )
@@ -1449,8 +1470,8 @@ def _orbitfit(
     fit_epoch : str
         Where a warm start (``initial_guess``) is fitted. ``'auto'`` (default):
         a guess whose epoch lies outside the observed arc is fitted at the
-        middle observation and reported at the guess epoch when the propagation
-        is faithful (see ``_warm_start_fit``). ``'guess'``: always fit at the
+        middle observation and reported at the guess epoch when the orbit there
+        fits the observations as well (see ``_warm_start_fit``). ``'guess'``: always fit at the
         guess epoch. Not applied to non-gravitational fits, whose propagation
         would need the non-gravitational parameters.
     """
@@ -1908,7 +1929,8 @@ def orbitfit(
         Where a warm start is fitted. ``'auto'`` (default): when the initial
         guess's epoch lies outside the observed arc, the fit is done at the
         middle observation, where it is well conditioned, and the result is
-        propagated back to the guess epoch if that propagation is faithful;
+        propagated back to the guess epoch if the orbit there fits the
+        observations as well;
         otherwise it is reported at the arc epoch (see ``epochMJD_TDB``).
         ``'guess'``: always fit at the guess epoch. Non-gravitational fits
         always use ``'guess'``.
