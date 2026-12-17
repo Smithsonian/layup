@@ -1344,7 +1344,11 @@ def _warm_start_fit(ephem, guess, observations, fit_epoch="auto", conv_frac=0.0)
     state to within ``_EPOCH_ROUNDTRIP_SIGMA`` of its own uncertainty, in every
     component. Otherwise it is reported at the arc epoch, which the
     ``epochMJD_TDB`` column states. If the fit inside the arc does not converge,
-    the guess is fitted at its own epoch, as with ``fit_epoch="guess"``.
+    the guess is also fitted at its own epoch, as with ``fit_epoch="guess"``. That
+    fit is returned if it converges. If it does not converge either, the fit
+    inside the arc is returned, unconverged and at the arc epoch, because a caller
+    that iterates (for example, an outlier-rejection loop) makes better progress
+    from there than from the guess epoch.
     """
     if fit_epoch not in ("auto", "guess"):
         raise ValueError(f"fit_epoch must be 'auto' or 'guess', got {fit_epoch!r}")
@@ -1365,7 +1369,16 @@ def _warm_start_fit(ephem, guess, observations, fit_epoch="auto", conv_frac=0.0)
     if res.flag != 0:
         logger.debug("Fit inside the arc did not converge (flag %d); fitting at the guess epoch.", res.flag)
         at_guess = run_from_vector_with_initial_guess(ephem, guess, observations, conv_frac=conv_frac)
-        return at_guess if at_guess.flag == 0 else res
+        if at_guess.flag == 0:
+            return at_guess
+        logger.info(
+            "Neither the fit inside the arc (flag %d) nor the fit at the guess epoch (flag %d) "
+            "converged; returning the fit inside the arc, at MJD %.5f.",
+            res.flag,
+            at_guess.flag,
+            res.epoch - 2400000.5,
+        )
+        return res
 
     back, _ = propagate_state(ephem, res, guess.epoch)
     if back.flag == 0:
