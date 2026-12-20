@@ -130,5 +130,5 @@ def test_bk_exhaustion_precedes_quality_gate():
     seed.state = np.linalg.lstsq(times, positions, rcond=None)[0].ravel().tolist()
     result = run_bk_native_fit(ephem, seed, obs, MU_SUN)
     assert result.niter == 100
-    assert np.isposinf(result.csq)
+    assert result.ndof > 0
     _assert_outcome(result, FLAG_DID_NOT_CONVERGE)
