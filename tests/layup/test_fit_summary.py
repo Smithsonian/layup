@@ -22,14 +22,18 @@ from layup.routines import (
 pytestmark = requires_ephem
 
 
-@pytest.fixture
-def optical_arc():
+def _optical_arc(*, clustered=False):
     """Noiseless optical positions from a moving observer with unequal axis weights."""
     ephem = get_ephem(str(EPHEM_CACHE))
     truth = FitResult()
     truth.epoch = 2460000.5
     truth.state = [1.0, 3.9, 0.4, -0.008, 0.002, 0.0015]
-    times = np.linspace(-6, 6, 13)
+    if clustered:
+        # Sparse cadence and a larger range offset expose stale curvature
+        # even when the solver returns flag 0 and a consistent objective.
+        times = (np.array([0, 2, 5])[:, None] + np.arange(4) * 0.02).ravel()
+    else:
+        times = np.linspace(-6, 6, 13)
     omega = np.sqrt(MU_SUN)
 
     def observation(t, ra, dec):
@@ -53,14 +57,17 @@ def optical_arc():
         obs.append(point)
     seed = FitResult()
     seed.epoch = truth.epoch
-    seed.state = [1.0, 3.86, 0.396, -0.008, 0.002, 0.0015]
+    seed.state = [1.0, 3.75 if clustered else 3.86, 0.396, -0.008, 0.002, 0.0015]
     return ephem, seed, obs
 
 
-@pytest.mark.parametrize("engine", ["cartesian", "bk_native"])
-def test_objective_and_covariance_at_returned_state(optical_arc, engine):
+@pytest.mark.parametrize(
+    "engine, clustered",
+    [("cartesian", False), ("bk_native", False), ("bk_native", True)],
+)
+def test_objective_and_covariance_at_returned_state(engine, clustered):
     """Check the cost and inverse curvature without assuming a unique orbit."""
-    ephem, seed, obs = optical_arc
+    ephem, seed, obs = _optical_arc(clustered=clustered)
     if engine == "bk_native":
         result = run_bk_native_fit(ephem, seed, obs, MU_SUN)
     else:
@@ -91,10 +98,12 @@ def test_objective_and_covariance_at_returned_state(optical_arc, engine):
     assert trace == pytest.approx(6.0, abs=1e-4)
 
 
-def test_cartesian_objective_at_iteration_limit(optical_arc):
+def test_cartesian_objective_at_iteration_limit():
     """A one-iteration screen must not report the cost of an unevaluated state."""
-    ephem, seed, obs = optical_arc
+    ephem, seed, obs = _optical_arc()
     result = run_from_vector_with_initial_guess(ephem, seed, obs, iter_max=1)
+    assert result.niter == 1
+    assert result.flag != 0
     mapped = np.array(residuals_at_state(ephem, result, obs, np.zeros((6, 6))))
     sigma = np.array([[o.ra_unc, o.dec_unc] for o in obs])
     assert result.csq == pytest.approx(np.sum((mapped[:, :2] / sigma) ** 2), rel=1e-9)
