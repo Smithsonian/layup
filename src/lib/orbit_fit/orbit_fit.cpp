@@ -1352,7 +1352,8 @@ namespace orbit_fit
         size_t nrows = total_residual_rows(detections);
         size_t ndof = (prior_info != nullptr) ? nrows : (nrows - npar);
         double thresh = 10.0;
-        if (ndof > 0 && (chi2_final / ndof) > thresh)
+        // A quality rejection implies convergence. Preserve an exhausted fit's flag.
+        if (flag == 0 && ndof > 0 && (chi2_final / ndof) > thresh)
         {
             flag = 2;
         }

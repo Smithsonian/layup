@@ -211,7 +211,8 @@ FitResult run_bk_native_fit(
     // ndof == 0 (exactly 3 detections -> 6 equations for 6 parameters) is an
     // exactly-determined fit: reduced chi2 is undefined (csq/0), so skip the
     // quality gate instead of dividing by zero and flagging on inf/nan.
-    if (ndof > 0 && (result.csq / (double)ndof) > thresh)
+    // A quality rejection implies convergence. Preserve an exhausted fit's flag.
+    if (result.flag == 0 && ndof > 0 && (result.csq / (double)ndof) > thresh)
     {
         result.flag = 2;  // "converged" but chi2/dof is too large
     }
