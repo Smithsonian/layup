@@ -61,6 +61,7 @@ FLAG_DEGENERATE_COV = 6  # converged; covariance degenerate, or a variance non-p
 FLAG_PRIOR_NOT_POSITIVE_DEFINITE = 7  # incremental: prior covariance ill-posed, so a full refit
 FLAG_INCREMENTAL_NO_FULL_OBS = 8  # incremental update with no full observation set to refit from
 FLAG_IMPLAUSIBLE_ORBIT = 9  # converged; hyperbolic excess speed implausibly large
+FLAG_TIME_BUDGET_EXCEEDED = 10  # abandoned: the fit did not finish within the per-object time budget
 
 # Hyperbolic excess speed, in km/s, above which a converged fit is reported as
 # physically impossible.
@@ -156,4 +157,4 @@ CONVERGED_FLAGS = (
 # run, and one where no initial-orbit candidate was found to score. Every other
 # flag carries a chi-square -- including the stage markers, since ``do_fit``
 # returns the lowest-chi-square candidate it tried.
-NO_CSQ_FLAGS = (FLAG_NOT_ATTEMPTED, FLAG_NO_SOLUTION)
+NO_CSQ_FLAGS = (FLAG_NOT_ATTEMPTED, FLAG_NO_SOLUTION, FLAG_TIME_BUDGET_EXCEEDED)

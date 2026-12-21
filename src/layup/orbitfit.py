@@ -26,11 +26,15 @@ from layup.routines import (
 try:
     from layup.routines import (
         get_ias15_adaptive_mode,
+        get_ias15_min_dt,
         set_ias15_adaptive_mode,
+        set_ias15_min_dt,
     )
 except ImportError:  # extension not rebuilt yet
     get_ias15_adaptive_mode = lambda: -1
     set_ias15_adaptive_mode = lambda m: None
+    get_ias15_min_dt = lambda: 0.0
+    set_ias15_min_dt = lambda v: None
 # MU_SUN (= heliocentric GM = k^2) is used by the BK-native fit for the
 # bound-orbit energy prior on gdot; SPEED_OF_LIGHT (au/day) by the radar ingest.
 from layup.constants import (
@@ -41,6 +45,7 @@ from layup.constants import (
     FLAG_CSQ_TOO_LARGE,
     FLAG_DEGENERATE_COV,
     FLAG_IMPLAUSIBLE_ORBIT,
+    FLAG_TIME_BUDGET_EXCEEDED,
     FLAG_INCREMENTAL_NO_FULL_OBS,
     FLAG_NO_ROOT_CONVERGED,
     FLAG_NO_SOLUTION,
@@ -910,7 +915,7 @@ class FitOutcome:
         return outcome
 
 
-def create_empty_result(id, dtypes):
+def create_empty_result(id, dtypes, flag=FLAG_NOT_ATTEMPTED):
     """Create an empty return object
 
     Parameters
@@ -919,6 +924,8 @@ def create_empty_result(id, dtypes):
         The id of the object to provide an empty result for
     dtypes : np.array
         The list of datatypes for the structured array.
+    flag : int
+        The flag to report. Default ``FLAG_NOT_ATTEMPTED``.
 
     Returns
     -------
@@ -937,12 +944,12 @@ def create_empty_result(id, dtypes):
                 np.nan,  # epoch
                 0,  # niter
                 np.nan,  # method
-                FLAG_NOT_ATTEMPTED,  # flag
+                flag,  # flag
                 "NONE",  # format
             )
             + (np.nan,) * 36  # Flat covariance matrix
             # never attempted: not converged, no stage reached, no gate applied
-            + (FitOutcome().as_row(FLAG_NOT_ATTEMPTED) if "converged" in dtypes.names else ())
+            + (FitOutcome().as_row(flag) if "converged" in dtypes.names else ())
             # non-grav columns (issue #351): NaN per a1/a2/a3 (+ _unc) that is present
             + tuple(np.nan for n in ("a1", "a2", "a3") if n in dtypes.names for _ in (0, 1))
             # obs fingerprint (issue #419): empty hash never matches, so a failed
@@ -1037,6 +1044,17 @@ _PREFILTER_THRESHOLD_SIGMA = 1000.0  # held-out residual filter cutoff
 # ASSIST's default (legacy mode 1).
 _PICKER_IAS15_ADAPTIVE_MODE = 2
 
+# IAS15 step-size floor, in days, while fitting the deferred close-approach
+# candidates (issue #606). Mode 2 is not always enough: a Gauss root placed
+# essentially at the Earth's position (the degenerate Earth-orbit branch) can
+# still drive the step towards zero, and then a single residual evaluation
+# never returns, so no iteration budget can stop it. With the floor such a root
+# returns in about a second with an enormous chi-square. The floor applies only
+# to the picker's screening fits: the winning candidate is only a seed, and the
+# fit to all the observations that follows runs without it, so a genuine
+# near-Earth object's reported orbit is not affected by the truncation.
+_PICKER_DEFERRED_IAS15_MIN_DT = 1e-3
+
 
 # Cache of the Python-side assist.Ephem handle. The C-side get_ephem()
 # from layup.routines returns the C struct; the Python residual filter
@@ -1076,6 +1094,7 @@ def do_fit(
     min_r_helio_AU: float = _PICKER_MIN_R_HELIO_AU,
     prefilter_threshold_sigma: float = _PREFILTER_THRESHOLD_SIGMA,
     picker_ias15_adaptive_mode: int = _PICKER_IAS15_ADAPTIVE_MODE,
+    deferred_ias15_min_dt: float = _PICKER_DEFERRED_IAS15_MIN_DT,
     outcome: "FitOutcome | None" = None,
     conv_frac: float = 0.0,
 ):
@@ -1115,6 +1134,9 @@ def do_fit(
         Two-tier LM iteration caps for the multi-root picker.
     min_r_helio_AU : float
         Lower bound on heliocentric distance for accepted IOD roots.
+    deferred_ias15_min_dt : float
+        IAS15 step-size floor, in days, used only while the picker fits the
+        deferred close-approach candidates (#606). 0 turns it off.
 
     Returns
     -------
@@ -1200,22 +1222,34 @@ def do_fit(
     safe, deferred = partition_close_approach(observations, solns)
     if deferred:
         logger.debug(f"Deferring {len(deferred)}/{len(solns)} close-approach candidate(s)")
+    deferred_ids = {id(soln) for soln in deferred}
+
+    saved_min_dt = get_ias15_min_dt()
+
+    def fit(soln, iter_max):
+        # The deferred (close-approach) roots are fitted with the step-size
+        # floor, the others without it (#606).
+        floored = id(soln) in deferred_ids and deferred_ias15_min_dt > 0
+        if floored:
+            set_ias15_min_dt(max(deferred_ias15_min_dt, saved_min_dt))
+        try:
+            return _run_fit(assist_ephem, soln, obs, engine, iter_max, conv_frac)
+        finally:
+            if floored:
+                set_ias15_min_dt(saved_min_dt)
 
     try:
-        candidates = [_run_fit(assist_ephem, soln, obs, engine, screen_iter_max, conv_frac) for soln in safe]
+        candidates = [fit(soln, screen_iter_max) for soln in safe]
         x = _pick_best_root(candidates, min_r_helio_AU)
         if x is None and deferred:
-            candidates += [
-                _run_fit(assist_ephem, soln, obs, engine, screen_iter_max, conv_frac) for soln in deferred
-            ]
+            candidates += [fit(soln, screen_iter_max) for soln in deferred]
             x = _pick_best_root(candidates, min_r_helio_AU)
         if x is None:
-            candidates = [
-                _run_fit(assist_ephem, soln, obs, engine, full_iter_max, conv_frac) for soln in solns
-            ]
+            candidates = [fit(soln, full_iter_max) for soln in solns]
             x = _pick_best_root(candidates, min_r_helio_AU)
     finally:
         set_ias15_adaptive_mode(saved_mode)
+        set_ias15_min_dt(saved_min_dt)
 
     if x is None and is_auto and len(obs) >= 3:
         # Every Gauss root (if any) failed to seed a converged LM. Fall back to
@@ -1743,6 +1777,7 @@ def orbitfit(
     skip_unchanged=False,
     configs=None,
     conv_frac=0.0,
+    per_object_budget_s=None,
 ):
     """This is the function that you would call interactively. i.e. from a notebook
 
@@ -1814,6 +1849,13 @@ def orbitfit(
         re-fit, warm-started from the prior state when available. Default False (every
         object is fit). The output always carries the ``obs_hash``/``nobs_fit``
         columns so it can seed the next cycle.
+    per_object_budget_s : float, optional
+        Wall-clock budget, in seconds, per object (issue #606). The whole call is
+        allowed ``per_object_budget_s`` times the number of rounds the workers
+        need (objects / ``num_workers``, rounded up). Objects still running when
+        that runs out are abandoned, their workers terminated, and each gets a
+        row with ``flag = 10`` (``FLAG_TIME_BUDGET_EXCEEDED``) and no orbit, so
+        the rest of the run is returned. Default ``None``: no limit.
     """
 
     # Incremental / steady-state pre-filter (issue #419). Before any per-obs
@@ -1871,11 +1913,34 @@ def orbitfit(
         per_arc=per_arc,
         skip_unchanged=skip_unchanged,
         conv_frac=conv_frac,
+        per_object_budget_s=per_object_budget_s,
     )
+    if per_object_budget_s is not None:
+        fitted = _add_abandoned_rows(fitted, data, primary_id_column_name, fit_nongrav, per_arc)
     # Re-attach objects carried forward unchanged by the #419 pre-filter.
     if carried_forward is not None and len(carried_forward):
         return np.concatenate([fitted, carried_forward])
     return fitted
+
+
+def _add_abandoned_rows(fitted, data, primary_id_column_name, fit_nongrav, per_arc):
+    """Give every object the time budget abandoned a flagged row (issue #606).
+
+    The budget drops an object that does not finish, so without this the caller
+    could not tell a timed-out object from one that was never in the input.
+    """
+    done = set(np.asarray(fitted[primary_id_column_name]).tolist()) if len(fitted) else set()
+    abandoned = [i for i in dict.fromkeys(np.asarray(data[primary_id_column_name]).tolist()) if i not in done]
+    if not abandoned:
+        return fitted
+    if len(fitted):
+        dtypes = fitted.dtype
+    else:
+        auto = isinstance(fit_nongrav, str) and fit_nongrav.strip().lower() == "auto"
+        mask, names = (0, ["A1", "A2", "A3"]) if auto else _parse_nongrav(fit_nongrav)
+        dtypes = _get_result_dtypes(primary_id_column_name, names, per_arc=per_arc and bool(mask))
+    rows = [create_empty_result(id=i, dtypes=dtypes, flag=FLAG_TIME_BUDGET_EXCEEDED) for i in abandoned]
+    return np.concatenate([fitted] + rows) if len(fitted) else np.concatenate(rows)
 
 
 def _observations_for_update(
@@ -2281,6 +2346,7 @@ def orbitfit_cli(
         output_orbit_format = cli_args.output_orbit_format
         iod = cli_args.iod
         engine = getattr(cli_args, "engine", "cartesian")
+        per_object_budget_s = getattr(cli_args, "per_object_budget", None)
     else:
         cache_dir = None
         debias = False
@@ -2289,6 +2355,7 @@ def orbitfit_cli(
         output_orbit_format = "COM"  # Default output orbit format.
         iod = "auto"
         engine = "cartesian"
+        per_object_budget_s = None
 
     _primary_id_column_name = cli_args.primary_id_column_name
 
@@ -2409,6 +2476,7 @@ def orbitfit_cli(
             iod=iod,
             engine=engine,
             configs=configs,
+            per_object_budget_s=per_object_budget_s,
         )
 
         # Convert the fit_orbits to the preferred output format
