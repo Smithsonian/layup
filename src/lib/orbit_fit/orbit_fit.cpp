@@ -195,9 +195,12 @@ namespace orbit_fit
             for (int it = 0; it < 3; it++)
             {
                 double tau = tau_d + tau_u;
-                rtx_x = xe - vox * tau - 0.5 * aox * tau * tau;
-                rtx_y = ye - voy * tau - 0.5 * aoy * tau * tau;
-                rtx_z = ze - voz * tau - 0.5 * aoz * tau * tau;
+                // x(t - tau) = x - v tau + a tau^2 / 2. The acceleration term
+                // is + (it was -, which put the station 0.3-1.9 km off for
+                // Goldstone and Arecibo and shifted delays by a tau^2 / c, 1-7 us).
+                rtx_x = xe - vox * tau + 0.5 * aox * tau * tau;
+                rtx_y = ye - voy * tau + 0.5 * aoy * tau * tau;
+                rtx_z = ze - voz * tau + 0.5 * aoz * tau * tau;
                 rhu_x = rbx - rtx_x;
                 rhu_y = rby - rtx_y;
                 rhu_z = rbz - rtx_z;
