@@ -95,7 +95,9 @@ FitResult run_bk_native_fit(
     // were tuned for the Cartesian fit's convergence and reused as-is.
     double lambda = (ARCSEC_PER_RAD * ARCSEC_PER_RAD) / 1000.0;
     const double rho_accept = 0.1;
-    Eigen::Matrix<double, 6, 6> C_no_lambda;  // Hessian sans Marquardt damping at the accepted state
+    // Undamped weighted Jacobian [ sqrt(W) B_bk ; sqrt(p) e_gdot ] at the accepted
+    // state, for the rank check and the covariance (covariance_from_jacobian).
+    Eigen::MatrixXd A_acc;
     bool have_accepted_step = false;
 
     const size_t iter_max = 100;
@@ -193,7 +195,18 @@ FitResult run_bk_native_fit(
             chi2_acc = chi2_cur;
             C_data_acc = C_data;
             grad_acc = grad;
-            C_no_lambda = C_data + P_prior;  // Hessian for the final covariance
+            {
+                const int nr = (int)B_bk.rows();
+                const bool has_prior = gdot_precision > 0.0;
+                A_acc.resize(nr + (has_prior ? 1 : 0), 6);
+                for (int i = 0; i < nr; i++)
+                    A_acc.row(i) = std::sqrt(W.coeff(i, i)) * B_bk.row(i);
+                if (has_prior)
+                {
+                    A_acc.row(nr).setZero();
+                    A_acc(nr, 5) = std::sqrt(gdot_precision);
+                }
+            }
             have_accepted_step = true;
             n_rej = 0;
         }
@@ -259,9 +272,15 @@ FitResult run_bk_native_fit(
     result.niter = (int)iters;
 
     // ----- Covariance in BK, then transform to Cartesian -----
+    // From a scaled, column-pivoting QR of the undamped weighted Jacobian
+    // (including the prior row) rather than by inverting the normal matrix; a
+    // converged fit whose scaled Jacobian is rank deficient is flag 11.
+    bool rank_deficient = false;
     if (have_accepted_step)
     {
-        const Eigen::Matrix<double, 6, 6> cov_bk = C_no_lambda.inverse();
+        const JacobianCovariance jc = covariance_from_jacobian(A_acc);
+        rank_deficient = !jc.full_rank;
+        const Eigen::Matrix<double, 6, 6> cov_bk = jc.cov;
         const Eigen::Matrix<double, 6, 6> J = dcart_dbk(bk, fid);
         const Eigen::Matrix<double, 6, 6> cov_cart = J * cov_bk * J.transpose();
         for (int i = 0; i < 6; i++)
@@ -280,6 +299,10 @@ FitResult run_bk_native_fit(
     if (ndof > 0 && (result.csq / (double)ndof) > thresh)
     {
         result.flag = 2;  // "converged" but chi2/dof is too large
+    }
+    if (rank_deficient && result.flag == 0)
+    {
+        result.flag = FLAG_RANK_DEFICIENT;
     }
 
     // ----- Cartesian state of the converged BK fit -----

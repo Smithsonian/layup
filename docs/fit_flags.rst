@@ -26,12 +26,13 @@ that report the individual facts behind them.
      - ``1`` if the fit converged but its chi-square per degree of freedom is above
        the acceptance threshold.
    * - ``failed_cov``
-     - ``1`` if the fit converged but its covariance is degenerate, or a variance is
-       non-positive. This check runs **only when non-gravitational parameters are
-       being fitted**, where it detects a non-gravitational term that has become
-       collinear with the state, and for an under-determined fit (flag ``10``).
-       Otherwise a gravity-only fit is never marked here, so a column of zeros
-       does not mean the covariances were examined and found sound.
+     - ``1`` if the fit converged but its covariance is not usable. Every converged
+       fit is checked for rank (flag ``11``): the weighted Jacobian at the solution,
+       with each parameter column scaled to unit norm, must have full numerical
+       rank. An under-determined fit, with fewer residual rows than parameters, is
+       also marked here (flag ``10``). When non-gravitational parameters are fitted,
+       a non-positive or non-finite variance of one of them is also marked here
+       (flag ``6``).
    * - ``failed_physical``
      - ``1`` if the fit converged but describes an orbit no real object could occupy:
        its hyperbolic excess speed is implausibly large.
@@ -108,6 +109,12 @@ The values are an enumeration, not a severity ordering.
        do not determine the orbit and its covariance is undefined, so
        ``failed_cov`` is also ``1``. An exactly determined fit (as many rows as
        parameters) is not flagged; its chi-square check is skipped.
+   * - ``11``
+     - Converged, but the data do not determine every parameter: the weighted
+       Jacobian at the solution, with each column scaled to unit norm, is rank
+       deficient (a column-pivoting QR finds a diagonal element below ``1e-10``
+       of the largest). The covariance is not usable, so ``failed_cov`` is also
+       ``1``.
 
 Values of ``stage``
 ----------------------------------------------------------------------------------------
