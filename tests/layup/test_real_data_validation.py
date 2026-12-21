@@ -108,6 +108,7 @@ def test_orbitfit_matches_jpl_on_real_mpc_data(prov_id, pos_rtol, vel_rtol):
         fit_epoch_jd,
         ref["epoch_jd_tdb"],
         atol=1e-9,
+        rtol=0,  # assert_allclose's default rtol=1e-7 is ~0.25 day at JD 2.46e6
         err_msg=(
             f"[{prov_id}] layup chose epoch {fit_epoch_jd} but the JPL fixture "
             f"is at {ref['epoch_jd_tdb']}.  Has the input data changed, or "

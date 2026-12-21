@@ -46,6 +46,13 @@ namespace orbit_fit
         bool per_arc = false;
         double a1_arc2 = 0.0, a2_arc2 = 0.0, a3_arc2 = 0.0;
         double a1_arc2_unc = 0.0, a2_arc2_unc = 0.0, a3_arc2_unc = 0.0;
+        // How the Levenberg-Marquardt loop ended (the LM_EXIT_* codes in
+        // orbit_fit.cpp), the decrease in chi-square g^T N^-1 g that the
+        // undamped step predicts at the reported state (-1 if never computed),
+        // and the number of consecutive rejected trials when the loop ended.
+        int exit_reason = 0;
+        double gain_gn = -1.0;
+        int n_rej = 0;
         // Joint covariance of a non-grav fit beyond the 6x6 state block `cov`.
         // ng_cross is the 6x3 state-amplitude block, row-major
         // (ng_cross[i*3 + p] = Cov(state_i, A_{p+1})); ng_cov is the 3x3
@@ -90,6 +97,15 @@ namespace orbit_fit
             .def_readwrite("a1_arc2_unc", &orbit_fit::FitResult::a1_arc2_unc, "1-sigma uncertainty on arc-B A1")
             .def_readwrite("a2_arc2_unc", &orbit_fit::FitResult::a2_arc2_unc, "1-sigma uncertainty on arc-B A2")
             .def_readwrite("a3_arc2_unc", &orbit_fit::FitResult::a3_arc2_unc, "1-sigma uncertainty on arc-B A3")
+            .def_readwrite("exit_reason", &orbit_fit::FitResult::exit_reason,
+                           "How the iteration ended: 0 unknown, 1 step below tolerance, 2 predicted "
+                           "chi-square decrease below 1e-6, 3 stall exit, 4 iteration limit at a minimum, "
+                           "5 iteration limit, 6 seed could not be evaluated")
+            .def_readwrite("gain_gn", &orbit_fit::FitResult::gain_gn,
+                           "Chi-square decrease g^T N^-1 g predicted by the undamped step at the reported "
+                           "state (-1 if not computed)")
+            .def_readwrite("n_rej", &orbit_fit::FitResult::n_rej,
+                           "Consecutive rejected trial steps when the iteration ended")
             .def_readwrite("ng_cross", &orbit_fit::FitResult::ng_cross,
                            "6x3 state-amplitude covariance, row-major: [i*3+p] = Cov(state_i, A_{p+1})")
             .def_readwrite("ng_cov", &orbit_fit::FitResult::ng_cov,

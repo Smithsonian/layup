@@ -63,6 +63,10 @@ def _drive(monkeypatch, flags, n_obs=6):
     monkeypatch.setattr(orbitfit, "get_iod", lambda name: (lambda obs, s: [_Fit(0)]))
     monkeypatch.setattr(orbitfit, "filter_candidates_by_residual", lambda cands, *a, **k: (list(cands), None))
     monkeypatch.setattr(orbitfit, "get_ephem", lambda *a, **k: None)
+    # The observations and fits here are placeholders with no geometry, so the
+    # mirrored-orbit check (#613) has nothing to test; it is covered in
+    # test_behind_observer.py.
+    monkeypatch.setattr(orbitfit, "_behind_observer", lambda *a, **k: False)
     outcome = FitOutcome()
     observations = [object()] * n_obs
     result = orbitfit.do_fit(
@@ -144,6 +148,7 @@ def test_outcome_is_optional_so_existing_callers_are_unaffected(monkeypatch):
     monkeypatch.setattr(orbitfit, "get_iod", lambda name: (lambda obs, s: [_Fit(0)]))
     monkeypatch.setattr(orbitfit, "filter_candidates_by_residual", lambda cands, *a, **k: (list(cands), None))
     monkeypatch.setattr(orbitfit, "get_ephem", lambda *a, **k: None)
+    monkeypatch.setattr(orbitfit, "_behind_observer", lambda *a, **k: False)  # placeholders, see _drive
     result = orbitfit.do_fit([object()] * 6, [list(range(6))], "/tmp", iod="gauss")
     assert result.flag == FLAG_CONVERGED
 

@@ -61,6 +61,7 @@ FLAG_DEGENERATE_COV = 6  # converged; covariance degenerate, or a variance non-p
 FLAG_PRIOR_NOT_POSITIVE_DEFINITE = 7  # incremental: prior covariance ill-posed, so a full refit
 FLAG_INCREMENTAL_NO_FULL_OBS = 8  # incremental update with no full observation set to refit from
 FLAG_IMPLAUSIBLE_ORBIT = 9  # converged; hyperbolic excess speed implausibly large
+FLAG_UNDERDETERMINED = 10  # converged; fewer residual rows than parameters, so the data do not determine it
 
 # Hyperbolic excess speed, in km/s, above which a converged fit is reported as
 # physically impossible.
@@ -140,7 +141,15 @@ OUTCOME_COLUMNS = ("accepted", "converged", "stage", "failed_csq", "failed_cov",
 # Which check each of the fitter's own post-convergence verdicts reports as
 # failed. Both are set *after* the Levenberg-Marquardt loop converges, so each
 # means "converged, then rejected".
-CXX_GATE_FLAGS = {FLAG_CSQ_TOO_LARGE: "failed_csq", FLAG_DEGENERATE_COV: "failed_cov"}
+#
+# An under-determined fit (fewer residual rows than parameters) has a singular
+# normal matrix, so its covariance is undefined: it is reported as a covariance
+# failure.
+CXX_GATE_FLAGS = {
+    FLAG_CSQ_TOO_LARGE: "failed_csq",
+    FLAG_DEGENERATE_COV: "failed_cov",
+    FLAG_UNDERDETERMINED: "failed_cov",
+}
 
 # The flags that mean the differential correction reached a solution. Every
 # flag whose comment above begins "converged" belongs here: the ones after
@@ -150,6 +159,7 @@ CONVERGED_FLAGS = (
     FLAG_CSQ_TOO_LARGE,
     FLAG_DEGENERATE_COV,
     FLAG_IMPLAUSIBLE_ORBIT,
+    FLAG_UNDERDETERMINED,
 )
 
 # The flags for which no chi-square exists to report: one where no fit was ever
