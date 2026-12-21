@@ -1059,20 +1059,45 @@ _PICKER_IAS15_ADAPTIVE_MODE = 2
 # cache_dir.
 
 
-def _pick_best_root(candidates, min_r_au):
+def _behind_observer(fit, observations):
+    """True if ``fit`` puts the object behind the observer (#613).
+
+    The optical residual is the same at a detection and at its antipode, so a
+    fit can converge, with a good χ², on the mirrored orbit: every computed line
+    of sight points away from its detection. Such an orbit is on the far side of
+    the observer at every observation, so one observation settles it. Take the
+    observation nearest the fit's epoch, move the state there in a straight line
+    (a mirrored orbit is typically an au or more behind the observer, far beyond
+    what the straight line misses over that interval), and test the sign of the
+    range along the observed line of sight.
+    """
+    if not observations:
+        return False
+    o = min(observations, key=lambda ob: abs(ob.epoch - fit.epoch))
+    s = np.asarray(fit.state, dtype=float)
+    r = s[:3] + s[3:6] * (o.epoch - fit.epoch)
+    rho_hat = np.asarray(o.rho_hat, dtype=float).ravel()
+    return float(rho_hat @ (r - np.asarray(o.observer_position, dtype=float).ravel())) <= 0.0
+
+
+def _pick_best_root(candidates, min_r_au, observations=None):
     """Pick the best converged candidate from a list of LM results.
 
     "Best" means smallest χ² among candidates that
 
-    1. report ``flag == 0`` (LM converged), and
-    2. have heliocentric distance > ``min_r_au`` (physical orbit).
+    1. report ``flag == 0`` (LM converged),
+    2. are not behind the observer (when ``observations`` is given;
+       a mirrored orbit, #613), and
+    3. have heliocentric distance > ``min_r_au`` (physical orbit).
 
-    Returns None if no candidate satisfies (1); in that case the caller
-    typically retries at a larger LM budget. If (1) is met but (2)
-    isn't, the smallest-χ² convergent root is still returned (better
+    Returns None if no candidate satisfies (1) and (2); in that case the
+    caller typically retries at a larger LM budget. If those are met but
+    (3) isn't, the smallest-χ² remaining root is still returned (better
     than nothing).
     """
     converged = [c for c in candidates if c.flag == 0]
+    if observations is not None:
+        converged = [c for c in converged if not _behind_observer(c, observations)]
     if not converged:
         return None
     sane = [c for c in converged if (c.state[0] ** 2 + c.state[1] ** 2 + c.state[2] ** 2) > min_r_au**2]
@@ -1218,17 +1243,17 @@ def do_fit(
 
     try:
         candidates = [_run_fit(assist_ephem, soln, obs, engine, screen_iter_max, conv_frac) for soln in safe]
-        x = _pick_best_root(candidates, min_r_helio_AU)
+        x = _pick_best_root(candidates, min_r_helio_AU, obs)
         if x is None and deferred:
             candidates += [
                 _run_fit(assist_ephem, soln, obs, engine, screen_iter_max, conv_frac) for soln in deferred
             ]
-            x = _pick_best_root(candidates, min_r_helio_AU)
+            x = _pick_best_root(candidates, min_r_helio_AU, obs)
         if x is None:
             candidates = [
                 _run_fit(assist_ephem, soln, obs, engine, full_iter_max, conv_frac) for soln in solns
             ]
-            x = _pick_best_root(candidates, min_r_helio_AU)
+            x = _pick_best_root(candidates, min_r_helio_AU, obs)
     finally:
         set_ias15_adaptive_mode(saved_mode)
 
@@ -1244,7 +1269,7 @@ def do_fit(
         if bk_seed.flag == 0:
             cand = _run_fit(assist_ephem, bk_seed, obs, engine, full_iter_max, conv_frac)
             candidates.append(cand)
-            if cand.flag == 0:
+            if cand.flag == 0 and not _behind_observer(cand, obs):
                 x = cand
 
     if x is None:

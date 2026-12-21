@@ -277,6 +277,22 @@ FitResult run_bk_iod(
         return result;
     }
 
+    // gamma > 0 puts the object in front of the *barycentre* along the fiducial
+    // direction, not in front of the observer. The object is in front of the
+    // observer at observation i only if d_i = 1 - gamma*s*ze_i > 0 (gdot pinned
+    // to 0; gamma*s is the fitted, still-scaled gamma, as in the refinement pass
+    // above). A seed with any d_i <= 0 lies on the far side of the observer, and
+    // LM from it can converge on the mirrored orbit (#613), so it fails here
+    // instead of being returned as a seed.
+    for (int i = 0; i < N; i++)
+    {
+        const double d_i = 1.0 - bk.gamma * s_fac * ze_v(i);
+        if (!(d_i > 0.0) || !std::isfinite(d_i))
+        {
+            return result;
+        }
+    }
+
     // 6x6 BK covariance: top-left 5x5 from the fit's inverse-normal
     // matrix; gdot row/column from the bound-orbit energy prior (gdot
     // is treated as uncorrelated with the data-constrained params).
