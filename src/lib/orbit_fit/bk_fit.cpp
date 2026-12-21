@@ -63,7 +63,19 @@ FitResult run_bk_native_fit(
     const BKState bk_seed = bk;
 
     // ----- Fixed bound-orbit energy prior on gdot -----
-    const double sgsq = sigma_gdot_sq(bk_seed, mu);
+    // The width is evaluated once, at the seed. When the seed's tangential rates
+    // already exceed escape, sigma_gdot_sq returns +inf. The prior used to be
+    // switched off for the whole fit in that case, and such fits stayed unbound:
+    // on month-long arcs of distant TNOs, every fit seeded unbound (40 of 65)
+    // converged unbound. Use instead the widest width any bound orbit at the
+    // seed's distance allows, the escape limit with no tangential motion,
+    // sigma^2 = 2 mu gamma^3. It is the weakest prior that still favors a bound
+    // orbit.
+    double sgsq = sigma_gdot_sq(bk_seed, mu);
+    if (!std::isfinite(sgsq) && bk_seed.gamma > 0.0)
+    {
+        sgsq = 2.0 * mu * bk_seed.gamma * bk_seed.gamma * bk_seed.gamma;
+    }
     const double gdot_precision = (std::isfinite(sgsq) && sgsq > 0.0) ? (1.0 / sgsq) : 0.0;
     Eigen::Matrix<double, 6, 6> P_prior = Eigen::Matrix<double, 6, 6>::Zero();
     P_prior(5, 5) = gdot_precision;
