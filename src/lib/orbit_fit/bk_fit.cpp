@@ -37,7 +37,7 @@ FitResult run_bk_native_fit(
     // handled here -- such observations would be treated as plain astrometry and
     // their extra information silently ignored. Use the Cartesian orbit_fit path
     // for those until BK gains rate/radar residual support.
-    result.ndof = (int)(2 * detections.size() - 6);
+    result.ndof = (int)(2 * (long)detections.size() - 6);
     result.state = initial_guess.state;
     result.cov.fill(0.0);
 
@@ -269,7 +269,10 @@ FitResult run_bk_native_fit(
                 result.cov[i * 6 + j] = cov_cart(i, j);
     }
 
-    const size_t ndof = detections.size() * 2 - 6;
+    // Signed for consistency with orbit_fit: the early return above (fewer than 3
+    // detections) keeps ndof >= 0 here, but an unsigned 2N - 6 would wrap if that
+    // guard ever moved.
+    const long ndof = (long)detections.size() * 2 - 6;
     const double thresh = 10.0;
     // ndof == 0 (exactly 3 detections -> 6 equations for 6 parameters) is an
     // exactly-determined fit: reduced chi2 is undefined (csq/0), so skip the

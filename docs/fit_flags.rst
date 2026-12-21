@@ -29,9 +29,9 @@ that report the individual facts behind them.
      - ``1`` if the fit converged but its covariance is degenerate, or a variance is
        non-positive. This check runs **only when non-gravitational parameters are
        being fitted**, where it detects a non-gravitational term that has become
-       collinear with the state. A gravity-only fit is never marked here, so a
-       column of zeros does not mean the covariances were examined and found
-       sound.
+       collinear with the state, and for an under-determined fit (flag ``10``).
+       Otherwise a gravity-only fit is never marked here, so a column of zeros
+       does not mean the covariances were examined and found sound.
    * - ``failed_physical``
      - ``1`` if the fit converged but describes an orbit no real object could occupy:
        its hyperbolic excess speed is implausibly large.
@@ -102,6 +102,12 @@ The values are an enumeration, not a severity ordering.
        refit. Bookkeeping rather than a fit failure.
    * - ``9``
      - Converged, but the orbit is not physically possible. See the note below.
+   * - ``10``
+     - Converged, but there are fewer residual rows than fitted parameters (for
+       example two astrometric positions, four rows, for six parameters). The data
+       do not determine the orbit and its covariance is undefined, so
+       ``failed_cov`` is also ``1``. An exactly determined fit (as many rows as
+       parameters) is not flagged; its chi-square check is skipped.
 
 Values of ``stage``
 ----------------------------------------------------------------------------------------
