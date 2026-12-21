@@ -20,9 +20,13 @@ import pytest
 
 from layup import iod
 from layup.orbitfit import _behind_observer, _build_sequence, _pick_best_root, do_fit
-from layup.routines import Observation
+from layup.constants import SPEED_OF_LIGHT
+from layup.routines import Observation, gauss
 
 from _bk_guards import EPHEM_CACHE, requires_ephem
+
+# GM_sun in au^3 / day^2, as in test_gauss.py.
+MU_SUN = 0.00029591220828559104
 
 # (jd_tdb, ra_deg, dec_deg, observer x, y, z [au, barycentric ICRF])
 # fmt: off
@@ -65,6 +69,21 @@ def test_gauss_keeps_no_root_behind_the_observer():
     roots = iod.get_iod("gauss")(observations, seq) or []
     for root in roots:
         assert _topocentric_range(root.state, root.epoch, observations) > 0.0
+
+
+def test_gauss_light_time_uses_topocentric_range():
+    """The root's epoch is t2 - a2/c, with a2 the range from the observer, not
+    t2 - |r2|/c. On detections 0, 2, 4 the root is 1.46 au from the observer and
+    2.44 au from the barycentre, so the two differ by 0.0057 day."""
+    observations, _ = _observations_108889()
+    o1, o2, o3 = observations[0], observations[2], observations[4]
+    roots = gauss(MU_SUN, o1, o2, o3, 1.0e-4, SPEED_OF_LIGHT)
+    assert roots
+    for root in roots:
+        r = np.asarray(root.state[:3], dtype=float)
+        rng = np.linalg.norm(r - np.asarray(o2.observer_position, dtype=float).ravel())
+        assert root.epoch == pytest.approx(o2.epoch - rng / SPEED_OF_LIGHT, abs=1e-9)
+        assert root.epoch != pytest.approx(o2.epoch - np.linalg.norm(r) / SPEED_OF_LIGHT, abs=1e-6)
 
 
 def _fake_obs(epoch, observer, rho_hat):
