@@ -147,12 +147,15 @@ namespace orbit_fit
         double Dz = Dv.z();
 
         // Calculate the partial deriviatives of the model
-        // observations with respect to the initial conditions
+        // observations with respect to the fitted parameters: the 6 initial
+        // conditions, then any non-gravitational amplitudes. `cov` sets how many
+        // there are; their variational particles are contiguous from `var`
+        // (add_variational_particles), so particle var+i is parameter i.
+        const size_t npar = (size_t)cov.rows();
+        std::vector<double> dxk(npar), dyk(npar), dzk(npar);
+        std::vector<double> drho_x(npar), drho_y(npar), drho_z(npar);
 
-        double dxk[6], dyk[6], dzk[6];
-        double drho_x[6], drho_y[6], drho_z[6];
-
-        for (size_t i = 0; i < 6; i++)
+        for (size_t i = 0; i < npar; i++)
         {
             size_t vn = var + i;
             dxk[i] = r->particles[vn].x;
@@ -162,10 +165,8 @@ namespace orbit_fit
 
         double invd = 1. / rho;
 
-        double ddist[6];
-        double dx_resid[6];
-        double dy_resid[6];
-        for (size_t i = 0; i < 6; i++)
+        std::vector<double> ddist(npar), dx_resid(npar), dy_resid(npar);
+        for (size_t i = 0; i < npar; i++)
         {
             // Derivative of topocentric distance w.r.t. parameters
             ddist[i] = rho_x * dxk[i] + rho_y * dyk[i] + rho_z * dzk[i];
@@ -179,9 +180,9 @@ namespace orbit_fit
         }
 
         Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic> B;
-        B.resize(2, 6);
+        B.resize(2, npar);
 
-        for (size_t jj = 0; jj < 6; jj++)
+        for (size_t jj = 0; jj < npar; jj++)
         {
             B(0, jj) = dx_resid[jj];
             B(1, jj) = dy_resid[jj];
@@ -202,6 +203,56 @@ namespace orbit_fit
         return result;
     }
 
+    // The indices (0=A1, 1=A2, 2=A3) of the amplitudes a fit solved for, in the
+    // order the fit put them in its parameter vector.
+    static std::vector<int> nongrav_active(const FitResult &fit)
+    {
+        std::vector<int> active;
+        for (int i = 0; i < 3; i++)
+            if (fit.nongrav_mask & (1 << i))
+                active.push_back(i);
+        return active;
+    }
+
+    // Number of amplitude parameters a prediction can carry for this fit: all of
+    // the fitted ones when the fit came with their covariance (ng_cov), else
+    // none. A row written before the joint covariance was saved has no ng_cov,
+    // and then the prediction maps the 6x6 state covariance alone, as before.
+    static int nongrav_cov_params(const FitResult &fit)
+    {
+        std::vector<int> active = nongrav_active(fit);
+        if (active.empty())
+            return 0;
+        for (int p : active)
+            if (!(fit.ng_cov[p * 3 + p] > 0.0))
+                return 0;
+        return (int)active.size();
+    }
+
+    // The (6+n) x (6+n) joint covariance of state and the first n fitted
+    // amplitudes: the caller's 6x6 state block, with the cross and amplitude
+    // blocks from the fit. n == 0 returns the state block unchanged.
+    static Eigen::MatrixXd joint_covariance(const FitResult &fit,
+                                            const Eigen::MatrixXd &cov6, int n)
+    {
+        if (n == 0)
+            return cov6;
+        std::vector<int> active = nongrav_active(fit);
+        Eigen::MatrixXd C = Eigen::MatrixXd::Zero(6 + n, 6 + n);
+        C.topLeftCorner(6, 6) = cov6.topLeftCorner(6, 6);
+        for (int k = 0; k < n; k++)
+        {
+            for (int i = 0; i < 6; i++)
+            {
+                C(i, 6 + k) = fit.ng_cross[i * 3 + active[k]];
+                C(6 + k, i) = C(i, 6 + k);
+            }
+            for (int l = 0; l < n; l++)
+                C(6 + k, 6 + l) = fit.ng_cov[active[k] * 3 + active[l]];
+        }
+        return C;
+    }
+
     // Enable ASSIST's Marsden non-gravitational force on a prediction simulation,
     // mirroring what the fit does (orbit_fit.cpp, issue #351). Without this a
     // prediction propagates gravity-only even when the fit solved for A1/A2/A3,
@@ -211,23 +262,29 @@ namespace orbit_fit
     // `pp` must outlive every integration on this simulation: ASSIST holds the
     // pointer, it does not copy. The caller owns it.
     //
-    // Only the real particle's [A1,A2,A3] are set. Prediction needs no parameter
-    // variational particles: the fit's covariance is already 6x6 in the state, and
-    // d(state)/dA is not propagated here.
+    // The g(r) law is the one the fit used (fit.gofr). When n_param > 0 the
+    // simulation also holds that many parameter variational particles right
+    // after the 6 state ones (add_variational_particles); each is pointed along
+    // its amplitude here, so it integrates d(state)/dA as in the fit.
     static void apply_nongrav_from_fit(struct assist_extras *ax,
                                        const FitResult &fit,
                                        std::vector<double> &pp,
-                                       size_t n_particles)
+                                       size_t n_particles,
+                                       int n_param = 0)
     {
         if (fit.nongrav_mask == 0)
             return;
         ax->forces = (enum ASSIST_FORCES)(ax->forces | ASSIST_FORCE_NON_GRAVITATIONAL);
-        // Same default g(r) as the fit: the asteroidal inverse square (r/r0)^-2.
-        ax->alpha = 1.0; ax->nm = 2.0; ax->nk = 0.0; ax->nn = 1.0; ax->r0 = 1.0;
+        ax->alpha = fit.gofr[0]; ax->nm = fit.gofr[1]; ax->nn = fit.gofr[2];
+        ax->nk = fit.gofr[3]; ax->r0 = fit.gofr[4];
         pp.assign(3 * n_particles, 0.0);
         pp[0] = (fit.nongrav_mask & 1) ? fit.a1 : 0.0;
         pp[1] = (fit.nongrav_mask & 2) ? fit.a2 : 0.0;
         pp[2] = (fit.nongrav_mask & 4) ? fit.a3 : 0.0;
+        std::vector<int> active = nongrav_active(fit);
+        const size_t nreal = 1;
+        for (int k = 0; k < n_param; k++)
+            pp[3 * (nreal + 6 + k) + active[k]] = 1.0;
         ax->particle_params = pp.data();
     }
 
@@ -258,17 +315,20 @@ namespace orbit_fit
         // 1. Add the main particle to the REBOUND simulation.
         reb_simulation_add(r, p0);
 
-        // 2. incorporate the variational particles
+        // 2. incorporate the variational particles, with one per fitted
+        //    amplitude when the fit carries their covariance.
+        const int n_param = fit ? nongrav_cov_params(*fit) : 0;
         int var;
-        add_variational_particles(r, 0, &var);
+        add_variational_particles(r, 0, &var, n_param);
 
         // issue #522: propagate with the fitted non-gravitational acceleration if
         // one was supplied. pp must outlive the integration below.
         std::vector<double> pp;
         if (fit)
-            apply_nongrav_from_fit(ax, *fit, pp, 1 + (size_t)r->N_var);
+            apply_nongrav_from_fit(ax, *fit, pp, 1 + (size_t)r->N_var, n_param);
 
-        PredictResult result = compute_single_predict(ephem, ax, var, this_det, cov, obs_cov);
+        Eigen::MatrixXd Cj = fit ? joint_covariance(*fit, cov, n_param) : cov;
+        PredictResult result = compute_single_predict(ephem, ax, var, this_det, Cj, obs_cov);
 
         assist_free(ax);
         reb_simulation_free(r);
@@ -328,18 +388,23 @@ namespace orbit_fit
 
         r->t = epoch - ephem->jd_ref;
         reb_simulation_add(r, p0);
+        // One variational particle per fitted amplitude when the fit carries
+        // their covariance, so the predicted uncertainty includes them and their
+        // correlation with the state.
+        const int n_param = nongrav_cov_params(fit);
         int var;
-        add_variational_particles(r, 0, &var);
+        add_variational_particles(r, 0, &var, n_param);
         // issue #522: propagate with the fitted non-gravitational acceleration,
         // not gravity-only. pp must outlive the integrations below.
         std::vector<double> pp;
-        apply_nongrav_from_fit(ax, fit, pp, 1 + (size_t)r->N_var);
+        apply_nongrav_from_fit(ax, fit, pp, 1 + (size_t)r->N_var, n_param);
 
+        Eigen::MatrixXd Cj = joint_covariance(fit, cov, n_param);
         Eigen::MatrixXd obs_cov(2, 2);
         for (size_t i = 0; i < in_seq.size(); ++i)
         {
             Observation this_det = detections[in_seq[i]];
-            results[out_seq[i]] = compute_single_predict(ephem, ax, var, this_det, cov, obs_cov);
+            results[out_seq[i]] = compute_single_predict(ephem, ax, var, this_det, Cj, obs_cov);
         }
 
         assist_free(ax);

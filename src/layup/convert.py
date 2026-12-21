@@ -13,6 +13,7 @@ from sorcha.ephemeris.simulation_setup import _create_assist_ephemeris
 from layup.utilities.data_processing_utilities import (
     get_cov_columns,
     get_format,
+    get_present_nongrav_columns,
     has_cov_columns,
     process_data,
     resolve_num_workers,
@@ -491,7 +492,16 @@ def _apply_convert(data, convert_to, cache_dir=None, primary_id_column_name=None
 
     # In addition to columns requested by the user, to be kept in the output, add in extra columns
     # that may have been added by the orbit fitting process.
-    cols_to_keep = extra_cols_to_keep + ORBIT_FIT_COLS
+    # The non-gravitational columns travel with the orbit: the fitted amplitudes,
+    # their uncertainties, their covariance with the state (always in BCART_EQ,
+    # see get_nongrav_cov_columns, so they need no transformation here) and the
+    # g(r) law. Dropping them would make a converted orbit predict gravity-only.
+    nongrav_keep = [(c, "f8") for c in get_present_nongrav_columns(data.dtype.names)]
+    cols_to_keep = (
+        extra_cols_to_keep
+        + ORBIT_FIT_COLS
+        + [c for c in nongrav_keep if c[0] not in {n for n, _ in extra_cols_to_keep}]
+    )
 
     # Filter the extra columns to keep to only those that are present in the data
     cols_to_keep = [(col, dtype) for col, dtype in cols_to_keep if col in data.dtype.names]

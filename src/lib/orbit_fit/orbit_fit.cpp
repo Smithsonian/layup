@@ -771,6 +771,7 @@ namespace orbit_fit
         // issue #522: pass the fitted non-gravitational parameters through, or the
         // residuals are those of a gravity-only trajectory started from a state
         // that was fitted WITH non-gravs -- which is not the fit's residual.
+        // The fit's own g(r) law, which the amplitudes refer to.
         const double a123[3] = {fit.a1, fit.a2, fit.a3};
         compute_residuals(ephem, p0, epoch,
                           detections,
@@ -778,22 +779,30 @@ namespace orbit_fit
                           forward_in_seq, forward_out_seq,
                           reverse_in_seq, reverse_out_seq,
                           fit.nongrav_mask,
-                          fit.nongrav_mask ? a123 : nullptr);
+                          fit.nongrav_mask ? a123 : nullptr,
+                          fit.nongrav_mask ? fit.gofr.data() : nullptr);
+
+        // Map the joint state + amplitude covariance when the fit carries it
+        // (the partials then hold 6 + n columns), else the state block alone.
+        const int n_param = nongrav_cov_params(fit);
+        const int npar = 6 + n_param;
+        const Eigen::MatrixXd Cj = joint_covariance(fit, cov, n_param);
 
         std::vector<std::array<double, 6>> out(N);
         for (size_t i = 0; i < N; ++i)
         {
             double oc00 = 0.0, oc01 = 0.0, oc11 = 0.0;
-            // Optical astrometry: 2 rows, B is 2x6 over the state parameters.
-            if (partials_vec[i].x_partials.size() >= 6 && partials_vec[i].y_partials.size() >= 6)
+            // Optical astrometry: 2 rows, B is 2 x npar over the fitted parameters.
+            if ((int)partials_vec[i].x_partials.size() >= npar &&
+                (int)partials_vec[i].y_partials.size() >= npar)
             {
-                Eigen::Matrix<double, 2, 6> B;
-                for (int j = 0; j < 6; ++j)
+                Eigen::MatrixXd B(2, npar);
+                for (int j = 0; j < npar; ++j)
                 {
                     B(0, j) = partials_vec[i].x_partials[j];
                     B(1, j) = partials_vec[i].y_partials[j];
                 }
-                Eigen::Matrix2d oc = B * cov * B.transpose();
+                Eigen::Matrix2d oc = B * Cj * B.transpose();
                 oc00 = oc(0, 0);
                 oc01 = oc(0, 1);
                 oc11 = oc(1, 1);
@@ -1773,6 +1782,24 @@ namespace orbit_fit
         for (int k = 0; k < nactive; k++)
             *unc[active[k]] =
                 (flag == 0 && cov.rows() >= npar) ? std::sqrt(cov(6 + k, 6 + k)) : NAN;
+
+        // Joint covariance beyond the state block, so predictions and
+        // propagations can carry the amplitude uncertainty and its correlation
+        // with the state. Per-arc fits are excluded: their amplitudes switch at
+        // an arc boundary that a single propagation does not model.
+        if (flag == 0 && !per_arc && nactive > 0 && cov.rows() >= 6 + nactive)
+        {
+            for (int k = 0; k < nactive; k++)
+            {
+                for (int i = 0; i < 6; i++)
+                    result.ng_cross[i * 3 + active[k]] = cov(i, 6 + k);
+                for (int l = 0; l < nactive; l++)
+                    result.ng_cov[active[k] * 3 + active[l]] = cov(6 + k, 6 + l);
+            }
+        }
+        if (nactive > 0 && gofr_ptr)
+            for (int i = 0; i < 5; i++)
+                result.gofr[i] = gofr_ptr[i];
 
         // Per-arc fit: arc B (later apparition) amplitudes live in the second
         // amplitude block (cov columns 6+nactive..). a1/a2/a3 above are arc A.
