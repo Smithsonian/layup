@@ -270,11 +270,13 @@ def to_rv(
         argp = np.deg2rad(rows["argPeri"].astype(float))
         M = np.deg2rad(rows["ma"].astype(float))
 
+        # Map an elliptic M into (-pi, pi]. A hyperbolic (e >= 1) M is signed and
+        # unbounded, so it is used as given (issue #605).
         M_wrap = M.copy()
-        idx = M_wrap > np.pi
+        idx = (M_wrap > np.pi) & (e < 1)
         M_wrap[idx] -= 2 * np.pi
 
-        tpJD = epochJD - M_wrap * np.sqrt(a**3 / mu)
+        tpJD = epochJD - M_wrap * np.sqrt(np.abs(a) ** 3 / mu)
         q = a * (1.0 - e)
 
         r = np.empty((rows.size, 3), dtype=float)
