@@ -970,6 +970,21 @@ def _carry_forward_result(prior_row, dtypes):
     return out
 
 
+def _prior_rows_by_id(prior, primary_id_column_name):
+    """Map each object id to one prior-fit row.
+
+    For an object with several rows, use the first converged one (flag 0), or
+    the first row if none converged. ``_orbitfit`` applies the same rule.
+    """
+    by_id = {}
+    for row in prior:
+        oid = row[primary_id_column_name]
+        held = by_id.get(oid)
+        if held is None or (int(held["flag"]) != 0 and int(row["flag"]) == 0):
+            by_id[oid] = row
+    return by_id
+
+
 def _partition_unchanged(data, initial_guess, primary_id_column_name, fit_nongrav):
     """Split raw observations into (to_fit, carried_forward) by obs fingerprint.
 
@@ -984,7 +999,7 @@ def _partition_unchanged(data, initial_guess, primary_id_column_name, fit_nongra
     _, nongrav_names = _parse_nongrav(fit_nongrav)
     out_dtype = _get_result_dtypes(primary_id_column_name, nongrav_names)
     prior = np.atleast_1d(initial_guess)
-    prior_by_id = {row[primary_id_column_name]: row for row in prior}
+    prior_by_id = _prior_rows_by_id(prior, primary_id_column_name)
     ids = data[primary_id_column_name]
     keep = np.ones(len(data), dtype=bool)
     carried = []
@@ -1405,13 +1420,26 @@ def _orbitfit(
         initial_guess = initial_guess[
             initial_guess[primary_id_column_name] == data[primary_id_column_name][0]
         ]
+        obj_id = data[primary_id_column_name][0]
         if len(initial_guess) == 0:
-            raise ValueError(
-                f"Initial guess data does not contain any rows for {primary_id_column_name} = {data[primary_id_column_name][0]}"
-            )
-        if initial_guess["flag"] != 0:
-            logger.debug("Initial guess data is from a failed run. Using default initial guess.")
+            # An object new since the guess file was written (for example,
+            # yesterday's results used as guesses for today's observations) is
+            # fitted from scratch, like one whose guess comes from a failed fit.
+            # It must not abort the whole run.
+            logger.info(f"No initial guess for {obj_id}. Using default initial guess.")
             initial_guess = None
+        else:
+            if len(initial_guess) > 1:
+                # Several rows for one object: use the first converged one.
+                converged = initial_guess[initial_guess["flag"] == 0]
+                logger.warning(
+                    f"Initial guess data has {len(initial_guess)} rows for {obj_id}. "
+                    f"Using the first{' converged' if len(converged) else ''} one."
+                )
+                initial_guess = converged[:1] if len(converged) else initial_guess[:1]
+            if initial_guess["flag"][0] != 0:
+                logger.debug("Initial guess data is from a failed run. Using default initial guess.")
+                initial_guess = None
 
     if not _is_valid_data(data):  # checks data being supplied to c++ code is valid
         output = create_empty_result(id=data[primary_id_column_name][0], dtypes=_RESULT_DTYPES)
@@ -2171,7 +2199,7 @@ def incremental_orbitfit(
 
     pid = primary_id_column_name
     out_dtype = _get_result_dtypes(pid)
-    prior_by_id = {row[pid]: row for row in np.atleast_1d(prior_catalog)} if prior_catalog is not None else {}
+    prior_by_id = _prior_rows_by_id(np.atleast_1d(prior_catalog), pid) if prior_catalog is not None else {}
     prior_obs_by_id = _group_by_id(prior_obs, pid)
 
     routing = Counter()
