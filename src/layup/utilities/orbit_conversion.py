@@ -3,6 +3,8 @@ This file copies the orbit_conversion_utilities as well as the ecliptic rotation
 and adapts them to jax, implementing the autograd jacobians needed for this process
 """
 
+import os
+
 import jax
 import jax.numpy as jnp
 import numba
@@ -10,9 +12,40 @@ import numpy as np
 from jax import config
 from jax.scipy.linalg import block_diag
 
+from layup.utilities.cache_location import default_cache_dir
 from layup.utilities.data_processing_utilities import parse_cov
 
 config.update("jax_enable_x64", True)
+
+#: Set to "0" to turn off layup's default jax compilation cache.
+LAYUP_JAX_CACHE_ENV_VAR = "LAYUP_JAX_CACHE"
+
+
+def enable_jax_compilation_cache():
+    """Keep jax's compiled covariance Jacobians on disk between processes (#607).
+
+    Each new process otherwise spends about a second (more on slower machines)
+    compiling the same Jacobians. The cache goes in
+    ``<layup cache dir>/jax_compilation_cache``. It is left alone if the user has
+    already pointed jax at a cache (``JAX_COMPILATION_CACHE_DIR``), and it is
+    skipped if ``LAYUP_JAX_CACHE=0``. Returns the cache directory, or None.
+    """
+    if os.environ.get(LAYUP_JAX_CACHE_ENV_VAR, "").strip() == "0":
+        return None
+    if config.jax_compilation_cache_dir:
+        return config.jax_compilation_cache_dir
+    cache_dir = default_cache_dir() / "jax_compilation_cache"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    config.update("jax_compilation_cache_dir", str(cache_dir))
+    # These compilations take well under jax's default 1 s threshold.
+    config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
+    return str(cache_dir)
+
+
+enable_jax_compilation_cache()
 
 OBLIQUITY_ECLIPTIC = 84381.448 * (1.0 / 3600) * np.pi / 180.0
 
@@ -46,7 +79,7 @@ ECL_TO_EQ_ROTATION_MATRIX = create_ecl_to_eq_rotation_matrix(OBLIQUITY_ECLIPTIC)
 EQ_TO_ECL_ROTATION_MATRIX = create_ecl_to_eq_rotation_matrix(-OBLIQUITY_ECLIPTIC)
 
 
-@numba.njit(fastmath=True)
+@numba.njit(fastmath=True, cache=True)
 def stumpff(x):
     """
     Computes the Stumpff function c_k(x) for k = 0, 1, 2, 3
@@ -90,7 +123,7 @@ def stumpff(x):
     return d0, d1, d2, d3
 
 
-@numba.njit(fastmath=True)
+@numba.njit(fastmath=True, cache=True)
 def root_function(s, mu, alpha, r0, r0dot, t):
     """
     Root function used in the Halley minimizer
@@ -133,7 +166,7 @@ def root_function(s, mu, alpha, r0, r0dot, t):
     return f, fp, fpp, fppp
 
 
-@numba.njit
+@numba.njit(cache=True)
 def halley_safe(x1, x2, mu, alpha, r0, r0dot, t, xacc=1e-14, maxit=100):
     """
     Applies the Halley root finding algorithm on the universal Kepler equation
@@ -221,7 +254,7 @@ def halley_safe(x1, x2, mu, alpha, r0, r0dot, t, xacc=1e-14, maxit=100):
     return False, np.nan, fp
 
 
-@numba.njit(fastmath=True)
+@numba.njit(fastmath=True, cache=True)
 def universal_cartesian(mu, q, e, incl, longnode, argperi, tp, epochMJD_TDB):
     """
     Converts from a series of orbital elements into state vectors

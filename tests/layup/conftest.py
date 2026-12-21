@@ -18,3 +18,26 @@ for _var in (
     "VECLIB_MAXIMUM_THREADS",
 ):
     os.environ.setdefault(_var, "1")
+
+
+import logging
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _restore_layup_logger():
+    """Undo what ``LayupLogger`` does to the ``layup`` logger after each test.
+
+    ``LayupLogger`` sets ``propagate = False`` and adds file and console
+    handlers. Left in place, that hides later tests' records from ``caplog``,
+    so log-checking tests failed in a full run but passed alone.
+    """
+    logger = logging.getLogger("layup")
+    saved = (logger.propagate, logger.level, list(logger.handlers))
+    yield
+    for handler in logger.handlers:
+        if handler not in saved[2]:
+            logger.removeHandler(handler)
+            handler.close()
+    logger.propagate, logger.level = saved[0], saved[1]
