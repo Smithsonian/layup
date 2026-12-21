@@ -37,7 +37,7 @@ FitResult run_bk_native_fit(
     // handled here -- such observations would be treated as plain astrometry and
     // their extra information silently ignored. Use the Cartesian orbit_fit path
     // for those until BK gains rate/radar residual support.
-    result.ndof = (int)(2 * detections.size() - 6);
+    result.ndof = (int)(2 * (long)detections.size() - 6);
     result.state = initial_guess.state;
     result.cov.fill(0.0);
 
@@ -115,6 +115,8 @@ FitResult run_bk_native_fit(
     Eigen::Matrix<double, 6, 1> grad_acc;
     Eigen::Matrix<double, 6, 1> dX;
     double pred = 0.0;
+    double gain_gn_acc = HUGE_VAL; // g^T N^-1 g at the accepted state
+    int n_rej = 0;                 // consecutive rejections there (stall exit, as in orbit_fit.cpp)
 
     size_t iters;
     for (iters = 0; iters < iter_max; iters++)
@@ -175,7 +177,10 @@ FitResult run_bk_native_fit(
         if (!have_accepted_step)
         {
             if (std::isnan(chi2_cur))
+            {
+                result.exit_reason = LM_EXIT_SEED_NAN;
                 break;  // the seed cannot be evaluated: flag stays nonzero
+            }
             accept = true;
         }
         else
@@ -203,10 +208,12 @@ FitResult run_bk_native_fit(
                 }
             }
             have_accepted_step = true;
+            n_rej = 0;
         }
         else
         {
             lambda *= 2.0;
+            n_rej++;
             bk = bk_acc;
         }
 
@@ -220,14 +227,23 @@ FitResult run_bk_native_fit(
             const Eigen::Matrix<double, 6, 1> gn =
                 (C_data_acc + P_prior).colPivHouseholderQr().solve(-grad_acc);
             const double gain_gn = -grad_acc.dot(gn);
+            gain_gn_acc = std::isfinite(gain_gn) ? gain_gn : HUGE_VAL;
             Eigen::MatrixXd gn_mat = gn;
-            if (converged(gn_mat, eps, chi2_acc) ||
-                (std::isfinite(gain_gn) && gain_gn < CHI2_GAIN_TOL))
+            const bool step_ok = converged(gn_mat, eps, chi2_acc);
+            if (step_ok || (std::isfinite(gain_gn) && gain_gn < CHI2_GAIN_TOL))
             {
                 result.flag = 0;
+                result.exit_reason = step_ok ? LM_EXIT_STEP : LM_EXIT_GAIN;
                 result.csq = chi2_acc;
                 break;
             }
+        }
+        else if (n_rej >= STALL_REJECTIONS && gain_gn_acc < CHI2_STALL_TOL)
+        {
+            result.flag = 0;  // at the minimum to within the noise floor
+            result.exit_reason = LM_EXIT_STALL;
+            result.csq = chi2_acc;
+            break;
         }
 
         // --- Take the trial step ---
@@ -242,6 +258,16 @@ FitResult run_bk_native_fit(
 
     // Report the last accepted state, whatever ended the loop.
     bk = bk_acc;
+    if (result.flag != 0 && have_accepted_step && iters == (size_t)iter_max && gain_gn_acc < CHI2_STALL_TOL)
+    {
+        result.flag = 0;  // reached iter_max at its minimum
+        result.exit_reason = LM_EXIT_ITERMAX_AT_MIN;
+        result.csq = chi2_acc;
+    }
+    else if (result.flag != 0 && iters == (size_t)iter_max)
+        result.exit_reason = LM_EXIT_ITERMAX;
+    result.gain_gn = (std::isfinite(gain_gn_acc) && gain_gn_acc != HUGE_VAL) ? gain_gn_acc : -1.0;
+    result.n_rej = n_rej;
 
     result.niter = (int)iters;
 
@@ -262,7 +288,10 @@ FitResult run_bk_native_fit(
                 result.cov[i * 6 + j] = cov_cart(i, j);
     }
 
-    const size_t ndof = detections.size() * 2 - 6;
+    // Signed for consistency with orbit_fit: the early return above (fewer than 3
+    // detections) keeps ndof >= 0 here, but an unsigned 2N - 6 would wrap if that
+    // guard ever moved.
+    const long ndof = (long)detections.size() * 2 - 6;
     const double thresh = 10.0;
     // ndof == 0 (exactly 3 detections -> 6 equations for 6 parameters) is an
     // exactly-determined fit: reduced chi2 is undefined (csq/0), so skip the

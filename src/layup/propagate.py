@@ -8,6 +8,13 @@ The state is integrated with ASSIST, the same dynamics the fitter uses, and the
 covariance is carried with it as ``C' = Phi C Phi^T`` where ``Phi`` is the
 state-transition matrix over the interval.
 
+An orbit fitted with non-gravitational parameters is integrated with them and
+with its g(r) law. When the row carries their covariance with the state
+(``cov_0_a2`` ...), the joint covariance is carried through the extended
+transition matrix ``[[Phi, Psi], [0, I]]``, ``Psi = d state / dA``: the 6x6
+block and the state-parameter columns are updated, and the parameters'
+own variances are unchanged.
+
 No light-time correction is applied. Propagation to an epoch is a dynamical
 operation; :mod:`layup.predict` applies light time because it computes an
 observable, and conflating the two would be a subtle and expensive error.
@@ -82,6 +89,15 @@ def propagate_row(fit_row, target_epoch_mjd_tdb, cache_dir=None, return_stm=Fals
                 name = f"cov_{i}_{j}"
                 if name in row.dtype.names:
                     row[name] = cov[i * 6 + j]
+        # The state-amplitude covariance moves with the state; the amplitudes,
+        # their variances and the g(r) law are constants and stay as they are.
+        cross = list(out.ng_cross)
+        for k, n in enumerate(("a1", "a2", "a3")):
+            if fit.nongrav_mask & (1 << k):
+                for i in range(6):
+                    name = f"cov_{i}_{n}"
+                    if name in row.dtype.names:
+                        row[name] = cross[i * 3 + k]
     else:
         if "flag" in row.dtype.names:
             row["flag"] = out.flag

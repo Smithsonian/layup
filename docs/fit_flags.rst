@@ -29,8 +29,10 @@ that report the individual facts behind them.
      - ``1`` if the fit converged but its covariance is not usable. Every converged
        fit is checked for rank (flag ``11``): the weighted Jacobian at the solution,
        with each parameter column scaled to unit norm, must have full numerical
-       rank. When non-gravitational parameters are fitted, a non-positive or
-       non-finite variance of one of them is also marked here (flag ``6``).
+       rank. An under-determined fit, with fewer residual rows than parameters, is
+       also marked here (flag ``10``). When non-gravitational parameters are fitted,
+       a non-positive or non-finite variance of one of them is also marked here
+       (flag ``6``).
    * - ``failed_physical``
      - ``1`` if the fit converged but describes an orbit no real object could occupy:
        its hyperbolic excess speed is implausibly large.
@@ -101,6 +103,12 @@ The values are an enumeration, not a severity ordering.
        refit. Bookkeeping rather than a fit failure.
    * - ``9``
      - Converged, but the orbit is not physically possible. See the note below.
+   * - ``10``
+     - Converged, but there are fewer residual rows than fitted parameters (for
+       example two astrometric positions, four rows, for six parameters). The data
+       do not determine the orbit and its covariance is undefined, so
+       ``failed_cov`` is also ``1``. An exactly determined fit (as many rows as
+       parameters) is not flagged; its chi-square check is skipped.
    * - ``11``
      - Converged, but the data do not determine every parameter: the weighted
        Jacobian at the solution, with each column scaled to unit norm, is rank

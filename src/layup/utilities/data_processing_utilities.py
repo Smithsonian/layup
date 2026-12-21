@@ -463,6 +463,44 @@ def process_data_by_id(data, n_workers, func, primary_id_column_name, per_object
     return _run_pool(tuple_task_list, n_workers, per_task_budget_s=per_object_budget_s, task_labels=ids)
 
 
+# g(r) law of a non-gravitational fit, [alpha, nm, nn, nk, r0] (Marsden et al.
+# 1973), saved with the amplitudes it refers to.
+GOFR_COLUMNS = ["gr_alpha", "gr_nm", "gr_nn", "gr_nk", "gr_r0"]
+GOFR_DEFAULT = (1.0, 2.0, 1.0, 0.0, 1.0)  # asteroidal inverse square (r / 1 au)^-2
+_NONGRAV_PARAMS = ("a1", "a2", "a3")
+
+
+def get_nongrav_cov_columns(nongrav_names):
+    """Columns that complete the joint covariance of a non-gravitational fit.
+
+    For each fitted amplitude ``n`` (``"A1"``..``"A3"``): ``cov_0_n`` ..
+    ``cov_5_n``, its covariance with the six state elements; then ``cov_n_m``
+    for each pair of fitted amplitudes; then the g(r) columns. The amplitude
+    variances are the squares of the existing ``a{n}_unc`` columns.
+
+    The state-amplitude columns always refer to the equatorial barycentric
+    Cartesian state (BCART_EQ) at the row's epoch, whatever the row's FORMAT:
+    ``convert`` changes the 6x6 block but carries these unchanged, and
+    ``predict``/``propagate`` work in BCART_EQ.
+    """
+    names = [str(n).lower() for n in nongrav_names]
+    if not names:
+        return []
+    cols = [f"cov_{i}_{n}" for n in names for i in range(6)]
+    cols += [f"cov_{a}_{b}" for k, a in enumerate(names) for b in names[k + 1 :]]
+    return cols + list(GOFR_COLUMNS)
+
+
+def get_present_nongrav_columns(column_names):
+    """All non-gravitational columns present in ``column_names``, in a fixed order:
+    values and uncertainties, then the joint-covariance and g(r) columns."""
+    present = set(column_names)
+    fitted = [n for n in _NONGRAV_PARAMS if n in present]
+    cols = [c for n in fitted for c in (n, n + "_unc", n + "_arc2", n + "_arc2_unc")]
+    cols += get_nongrav_cov_columns(fitted)
+    return [c for c in cols if c in present]
+
+
 def get_cov_columns():
     """
     Get the covariance columns that are expected in the structured numpy array
@@ -594,6 +632,34 @@ def parse_fit_result(
                 setattr(res, col, val)
                 mask |= bit
     res.nongrav_mask = mask
+
+    # Joint covariance of the fitted amplitudes: the state-amplitude
+    # and amplitude-amplitude blocks, and the g(r) law. The amplitude variances
+    # come from a{n}_unc, but are used only when the cross terms are present too:
+    # a row written before they were saved predicts with the 6x6 state block
+    # alone, as it always has, rather than with half of the joint covariance.
+    fitted = [k for k, n in enumerate(_NONGRAV_PARAMS) if mask & (1 << k)]
+    cross_cols = [f"cov_{i}_{_NONGRAV_PARAMS[k]}" for k in fitted for i in range(6)]
+    if fitted and all(c in names and np.isfinite(float(fit_result_row[c])) for c in cross_cols):
+        cross = np.zeros(18)
+        acov = np.zeros(9)
+        for k in fitted:
+            n = _NONGRAV_PARAMS[k]
+            for i in range(6):
+                cross[i * 3 + k] = float(fit_result_row[f"cov_{i}_{n}"])
+            unc = float(fit_result_row[n + "_unc"]) if n + "_unc" in names else np.nan
+            acov[k * 3 + k] = unc * unc if np.isfinite(unc) else 0.0
+            for l in fitted:
+                if l > k:
+                    c = f"cov_{n}_{_NONGRAV_PARAMS[l]}"
+                    v = float(fit_result_row[c]) if c in names else 0.0
+                    acov[k * 3 + l] = acov[l * 3 + k] = v if np.isfinite(v) else 0.0
+        res.ng_cross = list(cross)
+        res.ng_cov = list(acov)
+    if fitted and all(c in names for c in GOFR_COLUMNS):
+        gofr = [float(fit_result_row[c]) for c in GOFR_COLUMNS]
+        if all(np.isfinite(gofr)):
+            res.gofr = gofr
 
     return res
 

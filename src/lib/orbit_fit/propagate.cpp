@@ -51,11 +51,20 @@
         // explicitly -- REBOUND's default of -1 would leave ASSIST filling no
         // variational acceleration at all, and Phi would come back as the
         // identity with no error raised.
+        //
+        // A fit that solved for non-gravitational amplitudes is propagated with
+        // them (and with its g(r) law), as predict does (#522); otherwise the
+        // state would move gravity-only. When the fit also carries the
+        // amplitude covariance, one more variational particle per amplitude
+        // gives Psi = d state(t) / dA, so the joint covariance can be carried.
+        const int n_param = nongrav_cov_params(fit);
         int var = 0;
-        add_variational_particles(r, 0, &var, 0);
+        add_variational_particles(r, 0, &var, n_param);
 
         struct assist_extras *ax = assist_attach(r, ephem);
         apply_ias15_adaptive_mode(r);  // after attach: ASSIST forces mode 1
+        std::vector<double> pp;  // must outlive the integration
+        apply_nongrav_from_fit(ax, fit, pp, 1 + (size_t)r->N_var, n_param);
 
         assist_integrate_or_interpolate(ax, target_epoch - ephem->jd_ref);
 
@@ -83,17 +92,35 @@
 
         // C' = Phi C Phi^T. A zeroed input covariance stays zeroed, which is
         // what an unconverged fit carries (#547) and is the right answer for it.
-        Eigen::Matrix<double, 6, 6> Phi, C;
+        //
+        // With fitted amplitudes A (constants), the joint transition matrix is
+        // [[Phi, Psi], [0, I]], so with X = Cov(state, A) and P = Cov(A, A):
+        //   C' = Phi C Phi^T + Phi X Psi^T + Psi X^T Phi^T + Psi P Psi^T
+        //   X' = Phi X + Psi P,   P' = P.
+        const int npar = 6 + n_param;
+        Eigen::MatrixXd Phi_j = Eigen::MatrixXd::Identity(npar, npar);
         for (int i = 0; i < 6; i++)
             for (int j = 0; j < 6; j++)
-            {
-                Phi(i, j) = stm[i * 6 + j];
-                C(i, j) = fit.cov[i * 6 + j];
-            }
-        const Eigen::Matrix<double, 6, 6> Cn = Phi * C * Phi.transpose();
+                Phi_j(i, j) = stm[i * 6 + j];
+        for (int k = 0; k < n_param; k++)
+        {
+            const struct reb_particle v = r->particles[var + 6 + k];
+            Phi_j(0, 6 + k) = v.x;  Phi_j(1, 6 + k) = v.y;  Phi_j(2, 6 + k) = v.z;
+            Phi_j(3, 6 + k) = v.vx; Phi_j(4, 6 + k) = v.vy; Phi_j(5, 6 + k) = v.vz;
+        }
+        Eigen::MatrixXd C6(6, 6);
+        for (int i = 0; i < 6; i++)
+            for (int j = 0; j < 6; j++)
+                C6(i, j) = fit.cov[i * 6 + j];
+        const Eigen::MatrixXd Cj = joint_covariance(fit, C6, n_param);
+        const Eigen::MatrixXd Cn = Phi_j * Cj * Phi_j.transpose();
         for (int i = 0; i < 6; i++)
             for (int j = 0; j < 6; j++)
                 out.cov[i * 6 + j] = Cn(i, j);
+        std::vector<int> active = nongrav_active(fit);
+        for (int k = 0; k < n_param; k++)
+            for (int i = 0; i < 6; i++)
+                out.ng_cross[i * 3 + active[k]] = Cn(i, 6 + k);
 
         assist_free(ax);
         reb_simulation_free(r);

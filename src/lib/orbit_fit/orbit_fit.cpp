@@ -196,9 +196,12 @@ namespace orbit_fit
             for (int it = 0; it < 3; it++)
             {
                 double tau = tau_d + tau_u;
-                rtx_x = xe - vox * tau - 0.5 * aox * tau * tau;
-                rtx_y = ye - voy * tau - 0.5 * aoy * tau * tau;
-                rtx_z = ze - voz * tau - 0.5 * aoz * tau * tau;
+                // x(t - tau) = x - v tau + a tau^2 / 2. The acceleration term
+                // is + (it was -, which put the station 0.3-1.9 km off for
+                // Goldstone and Arecibo and shifted delays by a tau^2 / c, 1-7 us).
+                rtx_x = xe - vox * tau + 0.5 * aox * tau * tau;
+                rtx_y = ye - voy * tau + 0.5 * aoy * tau * tau;
+                rtx_z = ze - voz * tau + 0.5 * aoz * tau * tau;
                 rhu_x = rbx - rtx_x;
                 rhu_y = rby - rtx_y;
                 rhu_z = rbz - rtx_z;
@@ -769,6 +772,7 @@ namespace orbit_fit
         // issue #522: pass the fitted non-gravitational parameters through, or the
         // residuals are those of a gravity-only trajectory started from a state
         // that was fitted WITH non-gravs -- which is not the fit's residual.
+        // The fit's own g(r) law, which the amplitudes refer to.
         const double a123[3] = {fit.a1, fit.a2, fit.a3};
         compute_residuals(ephem, p0, epoch,
                           detections,
@@ -776,22 +780,30 @@ namespace orbit_fit
                           forward_in_seq, forward_out_seq,
                           reverse_in_seq, reverse_out_seq,
                           fit.nongrav_mask,
-                          fit.nongrav_mask ? a123 : nullptr);
+                          fit.nongrav_mask ? a123 : nullptr,
+                          fit.nongrav_mask ? fit.gofr.data() : nullptr);
+
+        // Map the joint state + amplitude covariance when the fit carries it
+        // (the partials then hold 6 + n columns), else the state block alone.
+        const int n_param = nongrav_cov_params(fit);
+        const int npar = 6 + n_param;
+        const Eigen::MatrixXd Cj = joint_covariance(fit, cov, n_param);
 
         std::vector<std::array<double, 6>> out(N);
         for (size_t i = 0; i < N; ++i)
         {
             double oc00 = 0.0, oc01 = 0.0, oc11 = 0.0;
-            // Optical astrometry: 2 rows, B is 2x6 over the state parameters.
-            if (partials_vec[i].x_partials.size() >= 6 && partials_vec[i].y_partials.size() >= 6)
+            // Optical astrometry: 2 rows, B is 2 x npar over the fitted parameters.
+            if ((int)partials_vec[i].x_partials.size() >= npar &&
+                (int)partials_vec[i].y_partials.size() >= npar)
             {
-                Eigen::Matrix<double, 2, 6> B;
-                for (int j = 0; j < 6; ++j)
+                Eigen::MatrixXd B(2, npar);
+                for (int j = 0; j < npar; ++j)
                 {
                     B(0, j) = partials_vec[i].x_partials[j];
                     B(1, j) = partials_vec[i].y_partials[j];
                 }
-                Eigen::Matrix2d oc = B * cov * B.transpose();
+                Eigen::Matrix2d oc = B * Cj * B.transpose();
                 oc00 = oc(0, 0);
                 oc01 = oc(0, 1);
                 oc11 = oc(1, 1);
@@ -1087,6 +1099,40 @@ namespace orbit_fit
     // fit in BK coordinates stalls with Gauss-Newton steps of 4e-11, far above eps = 1e-12,
     // at a chi-square already fixed to ten digits.
     constexpr double CHI2_GAIN_TOL = 1e-6;
+
+    // Stall exit. At the noise floor of the integration and the partials, a fit
+    // can sit at its minimum while the undamped step there still predicts a
+    // decrease of a few times CHI2_GAIN_TOL that no trial can realise: every trial
+    // is rejected, lambda grows, and the loop used to run to iter_max and report
+    // a failure for a fit that had in fact converged (measured on the catalogue:
+    // chi-square equal to 3e-7, the state within 1e-8 au). After STALL_REJECTIONS
+    // consecutive rejections at one accepted state, that state is reported as
+    // converged when the decrease the undamped step predicts is below
+    // CHI2_STALL_TOL, a step of about 0.03 sigma. The same bound applies to a fit
+    // that reaches iter_max. A larger predicted decrease still ends in failure.
+    constexpr double CHI2_STALL_TOL = 1e-3;
+    constexpr int STALL_REJECTIONS = 6;
+
+    // How the LM loop ended, reported in FitResult.exit_reason.
+    enum LMExit
+    {
+        LM_EXIT_UNKNOWN = 0,
+        LM_EXIT_STEP = 1,           // undamped step below the step tolerance
+        LM_EXIT_GAIN = 2,           // g^T N^-1 g below CHI2_GAIN_TOL
+        LM_EXIT_STALL = 3,          // STALL_REJECTIONS rejections, g^T N^-1 g below CHI2_STALL_TOL
+        LM_EXIT_ITERMAX_AT_MIN = 4, // iter_max reached, g^T N^-1 g below CHI2_STALL_TOL
+        LM_EXIT_ITERMAX = 5,        // iter_max reached: not converged
+        LM_EXIT_SEED_NAN = 6,       // the seed could not be evaluated
+    };
+    // Exit record of the most recent LM loop on this thread, copied into the
+    // FitResult by the caller (the loop's own signature carries only the flag).
+    struct LMExitRecord
+    {
+        int reason = LM_EXIT_UNKNOWN;
+        double gain_gn = -1.0;
+        int n_rej = 0;
+    };
+    static thread_local LMExitRecord g_lm_exit;
 
     int converged(const Eigen::MatrixXd &dX, double eps, double chi2,
                   const Eigen::MatrixXd *N = nullptr, double frac = 0.0)
@@ -1433,6 +1479,9 @@ namespace orbit_fit
 
         double pred = 0.0; // reduction of the objective predicted for the trial step
         Eigen::MatrixXd grad;
+        double gain_gn_acc = HUGE_VAL; // g^T N^-1 g at the accepted state
+        int n_rej = 0;                 // consecutive rejections at that state
+        g_lm_exit = LMExitRecord();
 
         for (iters = 0; iters < iter_max; iters++)
         {
@@ -1480,6 +1529,7 @@ namespace orbit_fit
                 {
                     // The seed itself cannot be evaluated: report failure.
                     chi2_final = chi2_d;
+                    g_lm_exit.reason = LM_EXIT_SEED_NAN;
                     break;
                 }
                 accept = true;
@@ -1506,11 +1556,13 @@ namespace orbit_fit
                 C_acc = C;
                 scaled_ok = have_accepted_step; // not on the seed (#477 guard)
                 have_accepted_step = true;
+                n_rej = 0;
             }
             else
             {
                 // Return to the accepted state and re-solve with more damping.
                 lambda *= 2.0;
+                n_rej++;
                 restore_accepted();
                 compute_dX(resid_acc, partials_acc, W, dX, C, chi2, grad, lambda, npar,
                            prior_info, prior_info != nullptr ? &prior_dx_acc : nullptr);
@@ -1529,18 +1581,38 @@ namespace orbit_fit
                 compute_dX(resid_acc, partials_acc, W, dX_gn, C_gn, chi2_gn, grad_gn, 0.0, npar,
                            prior_info, prior_info != nullptr ? &prior_dx_acc : nullptr);
                 const double gain_gn = -(grad_gn.transpose() * dX_gn)(0, 0);
-                if (converged(dX_gn, eps, chi2d_acc, Nconv, conv_frac) ||
-                    (std::isfinite(gain_gn) && gain_gn < CHI2_GAIN_TOL))
+                gain_gn_acc = std::isfinite(gain_gn) ? gain_gn : HUGE_VAL;
+                const bool step_ok = converged(dX_gn, eps, chi2d_acc, Nconv, conv_frac);
+                if (step_ok || (std::isfinite(gain_gn) && gain_gn < CHI2_GAIN_TOL))
                 {
                     flag = 0;
+                    g_lm_exit.reason = step_ok ? LM_EXIT_STEP : LM_EXIT_GAIN;
                     break;
                 }
+            }
+
+            else if (n_rej >= STALL_REJECTIONS && gain_gn_acc < CHI2_STALL_TOL)
+            {
+                flag = 0; // at the minimum to within the noise floor
+                g_lm_exit.reason = LM_EXIT_STALL;
+                break;
             }
 
             // Take the trial step.
             pred = (dX.transpose() * (lambda * dX - grad))(0, 0);
             apply_step(dX);
         }
+        // A fit that reaches iter_max at a state whose undamped step predicts a
+        // negligible decrease is at its minimum: report it as converged.
+        if (flag != 0 && have_accepted_step && iters == iter_max && gain_gn_acc < CHI2_STALL_TOL)
+        {
+            flag = 0;
+            g_lm_exit.reason = LM_EXIT_ITERMAX_AT_MIN;
+        }
+        else if (flag != 0 && iters == iter_max)
+            g_lm_exit.reason = LM_EXIT_ITERMAX;
+        g_lm_exit.gain_gn = std::isfinite(gain_gn_acc) && gain_gn_acc != HUGE_VAL ? gain_gn_acc : -1.0;
+        g_lm_exit.n_rej = n_rej;
 
         // Report the last accepted iterate, whatever ended the loop: its state,
         // data chi-square, residuals, partials and undamped normal matrix agree.
@@ -1560,12 +1632,23 @@ namespace orbit_fit
         // observations, so the data-only chi-square (chi2_final) is assessed over
         // the new-obs rows themselves. Skip the check when there are no rows to
         // avoid a divide-by-zero (a prior-only update, which the driver avoids).
-        size_t nrows = total_residual_rows(detections);
-        size_t ndof = (prior_info != nullptr) ? nrows : (nrows - npar);
+        //
+        // dof is signed: with fewer residual rows than parameters (e.g. two
+        // astrometric observations, 4 rows for 6 parameters) rows - npar is
+        // negative. As size_t it wrapped to ~1.8e19, which made the check below
+        // pass for any chi-square. Such a fit is not determined by the data, so a
+        // converged one is reported as flag 10 instead of being accepted. dof == 0
+        // (exactly determined) skips the chi-square check, as before.
+        long nrows = (long)total_residual_rows(detections);
+        long ndof = (prior_info != nullptr) ? nrows : (nrows - (long)npar);
         double thresh = 10.0;
-        if (ndof > 0 && (chi2_final / ndof) > thresh)
+        if (ndof > 0 && (chi2_final / (double)ndof) > thresh)
         {
             flag = 2;
+        }
+        if (ndof < 0 && flag == 0)
+        {
+            flag = 10;
         }
 
         // Covariance and rank check from a scaled, column-pivoting QR of the
@@ -1736,7 +1819,7 @@ namespace orbit_fit
         int success = 1;
         size_t iters;
         double chi2_final;
-        size_t dof;
+        long dof;
 
         // Non-grav g(r) law [alpha,nm,nn,nk,r0]; empty -> the default inverse-square.
         if (!gofr.empty() && gofr.size() != 5)
@@ -1798,7 +1881,7 @@ namespace orbit_fit
                 nactive++;
             }
         int npar = per_arc ? 6 + 2 * nactive : 6 + nactive;
-        dof = total_residual_rows(detections) - npar;
+        dof = (long)total_residual_rows(detections) - (long)npar;
 
         FitResult result;
 	
@@ -1809,6 +1892,9 @@ namespace orbit_fit
         result.csq = chi2_final;
         result.ndof = dof;
         result.niter = iters;
+        result.exit_reason = g_lm_exit.reason;
+        result.gain_gn = g_lm_exit.gain_gn;
+        result.n_rej = g_lm_exit.n_rej;
         result.state[0] = p1.x;
         result.state[1] = p1.y;
         result.state[2] = p1.z;
@@ -1842,6 +1928,24 @@ namespace orbit_fit
         for (int k = 0; k < nactive; k++)
             *unc[active[k]] =
                 (flag == 0 && cov.rows() >= npar) ? std::sqrt(cov(6 + k, 6 + k)) : NAN;
+
+        // Joint covariance beyond the state block, so predictions and
+        // propagations can carry the amplitude uncertainty and its correlation
+        // with the state. Per-arc fits are excluded: their amplitudes switch at
+        // an arc boundary that a single propagation does not model.
+        if (flag == 0 && !per_arc && nactive > 0 && cov.rows() >= 6 + nactive)
+        {
+            for (int k = 0; k < nactive; k++)
+            {
+                for (int i = 0; i < 6; i++)
+                    result.ng_cross[i * 3 + active[k]] = cov(i, 6 + k);
+                for (int l = 0; l < nactive; l++)
+                    result.ng_cov[active[k] * 3 + active[l]] = cov(6 + k, 6 + l);
+            }
+        }
+        if (nactive > 0 && gofr_ptr)
+            for (int i = 0; i < 5; i++)
+                result.gofr[i] = gofr_ptr[i];
 
         // Per-arc fit: arc B (later apparition) amplitudes live in the second
         // amplitude block (cov columns 6+nactive..). a1/a2/a3 above are arc A.
@@ -1937,6 +2041,9 @@ namespace orbit_fit
         // so the data-only chi-square is assessed over the new-obs rows.
         result.ndof = total_residual_rows(new_detections);
         result.niter = iters;
+        result.exit_reason = g_lm_exit.reason;
+        result.gain_gn = g_lm_exit.gain_gn;
+        result.n_rej = g_lm_exit.n_rej;
         result.state[0] = p1.x;
         result.state[1] = p1.y;
         result.state[2] = p1.z;

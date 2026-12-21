@@ -111,7 +111,7 @@ def _radar_observables(ephem, true_state, epoch, obs_jd_tdb, r_obs, v_obs, a_obs
     tau_u = tau_d
     for _ in range(5):  # up leg, station Taylor-extrapolated to transmit
         tau = tau_d + tau_u
-        r_tx = r_obs - v_obs * tau - 0.5 * a_obs * tau * tau
+        r_tx = r_obs - v_obs * tau + 0.5 * a_obs * tau * tau
         rho_u_vec = r_ast - r_tx
         rho_u = float(np.linalg.norm(rho_u_vec))
         tau_u = rho_u / SPEED_OF_LIGHT

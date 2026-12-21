@@ -17,6 +17,7 @@ from layup.routines import (
     Observation,
     gauss,
     get_ephem,
+    residuals_at_state,
     run_bk_iod,
     run_bk_native_fit,
     run_from_vector_with_initial_guess,
@@ -41,6 +42,7 @@ from layup.constants import (
     FLAG_CSQ_TOO_LARGE,
     FLAG_DEGENERATE_COV,
     FLAG_IMPLAUSIBLE_ORBIT,
+    FLAG_UNDERDETERMINED,
     FLAG_RANK_DEFICIENT,
     FLAG_INCREMENTAL_NO_FULL_OBS,
     FLAG_NO_ROOT_CONVERGED,
@@ -89,6 +91,7 @@ from layup.iod import filter_candidates_by_residual, get_iod, iod_methods, parti
 
 from layup.utilities.astrometric_uncertainty import astrometric_uncertainty_Veres2017
 from layup.utilities.data_processing_utilities import (
+    get_nongrav_cov_columns,
     LayupObservatory,
     create_chunks,
     get_cov_columns,
@@ -359,6 +362,31 @@ def _select_nongrav_auto(
     return res_grav  # no non-grav model is warranted
 
 
+def _nongrav_cov_row(res, nongrav_names, success, per_arc=False):
+    """Values for the get_nongrav_cov_columns block of one output row.
+
+    The state-amplitude and amplitude-amplitude covariances of the parameters
+    the fit adopted, and the g(r) law they refer to. NaN for parameters that
+    were not adopted, for a failed fit, and for a per-arc fit, whose amplitudes
+    change at an arc boundary that one joint covariance cannot describe.
+    """
+    names = [str(n).upper() for n in nongrav_names]
+    if not names:
+        return ()
+    mask = getattr(res, "nongrav_mask", 0) if (success and not per_arc) else 0
+    on = {n: bool(mask & _NONGRAV_BITS[n]) for n in names}
+    idx = {"A1": 0, "A2": 1, "A3": 2}
+    cross, acov = list(res.ng_cross), list(res.ng_cov)
+    vals = [cross[i * 3 + idx[n]] if on[n] else np.nan for n in names for i in range(6)]
+    vals += [
+        acov[idx[a] * 3 + idx[b]] if (on[a] and on[b]) else np.nan
+        for k, a in enumerate(names)
+        for b in names[k + 1 :]
+    ]
+    vals += list(res.gofr) if any(on.values()) else [np.nan] * 5
+    return tuple(vals)
+
+
 def _get_result_dtypes(primary_id_column_name: str, nongrav_names=(), per_arc=False):
     """Helper function to create the result dtype with the correct primary ID column name.
 
@@ -401,6 +429,10 @@ def _get_result_dtypes(primary_id_column_name: str, nongrav_names=(), per_arc=Fa
         # that both existing layout invariants still hold: the fingerprint stays
         # last, and the non-grav columns stay immediately before it.
         + [(name, "i1") for name in OUTCOME_COLUMNS]
+        # Joint covariance of a non-grav fit beyond the 6x6 state block, and its
+        # g(r) law (get_nongrav_cov_columns). Placed ahead of the value columns
+        # so those keep their place immediately before the fingerprint.
+        + [(col, "f8") for col in get_nongrav_cov_columns(nongrav_names)]
         + [  # non-grav params (issue #351), value + 1-sigma per fitted param
             (col, "f8") for n in nongrav_names for col in (n.lower(), n.lower() + "_unc")
         ]
@@ -902,6 +934,7 @@ class FitOutcome:
             FLAG_CSQ_TOO_LARGE: STAGE_COMPLETE,
             FLAG_DEGENERATE_COV: STAGE_COMPLETE,
             FLAG_IMPLAUSIBLE_ORBIT: STAGE_COMPLETE,
+            FLAG_UNDERDETERMINED: STAGE_COMPLETE,
             FLAG_RANK_DEFICIENT: STAGE_COMPLETE,
             FLAG_NO_ROOT_CONVERGED: STAGE_PRIMARY,
             FLAG_BUILDUP_FAILED: STAGE_BUILDUP,
@@ -945,7 +978,11 @@ def create_empty_result(id, dtypes):
             + (np.nan,) * 36  # Flat covariance matrix
             # never attempted: not converged, no stage reached, no gate applied
             + (FitOutcome().as_row(FLAG_NOT_ATTEMPTED) if "converged" in dtypes.names else ())
-            # non-grav columns (issue #351): NaN per a1/a2/a3 (+ _unc) that is present
+            # joint-covariance and g(r) columns, then the non-grav values (issue
+            # #351): NaN per a1/a2/a3 (+ _unc) that is present
+            + tuple(
+                np.nan for _ in get_nongrav_cov_columns([n for n in ("a1", "a2", "a3") if n in dtypes.names])
+            )
             + tuple(np.nan for n in ("a1", "a2", "a3") if n in dtypes.names for _ in (0, 1))
             # obs fingerprint (issue #419): empty hash never matches, so a failed
             # or invalid fit is always retried next cycle rather than skipped.
@@ -972,6 +1009,21 @@ def _carry_forward_result(prior_row, dtypes):
     return out
 
 
+def _prior_rows_by_id(prior, primary_id_column_name):
+    """Map each object id to one prior-fit row.
+
+    For an object with several rows, use the first converged one (flag 0), or
+    the first row if none converged. ``_orbitfit`` applies the same rule.
+    """
+    by_id = {}
+    for row in prior:
+        oid = row[primary_id_column_name]
+        held = by_id.get(oid)
+        if held is None or (int(held["flag"]) != 0 and int(row["flag"]) == 0):
+            by_id[oid] = row
+    return by_id
+
+
 def _partition_unchanged(data, initial_guess, primary_id_column_name, fit_nongrav):
     """Split raw observations into (to_fit, carried_forward) by obs fingerprint.
 
@@ -986,7 +1038,7 @@ def _partition_unchanged(data, initial_guess, primary_id_column_name, fit_nongra
     _, nongrav_names = _parse_nongrav(fit_nongrav)
     out_dtype = _get_result_dtypes(primary_id_column_name, nongrav_names)
     prior = np.atleast_1d(initial_guess)
-    prior_by_id = {row[primary_id_column_name]: row for row in prior}
+    prior_by_id = _prior_rows_by_id(prior, primary_id_column_name)
     ids = data[primary_id_column_name]
     keep = np.ones(len(data), dtype=bool)
     carried = []
@@ -1046,20 +1098,45 @@ _PICKER_IAS15_ADAPTIVE_MODE = 2
 # cache_dir.
 
 
-def _pick_best_root(candidates, min_r_au):
+def _behind_observer(fit, observations):
+    """True if ``fit`` puts the object behind the observer (#613).
+
+    The optical residual is the same at a detection and at its antipode, so a
+    fit can converge, with a good χ², on the mirrored orbit: every computed line
+    of sight points away from its detection. Such an orbit is on the far side of
+    the observer at every observation, so one observation settles it. Take the
+    observation nearest the fit's epoch, move the state there in a straight line
+    (a mirrored orbit is typically an au or more behind the observer, far beyond
+    what the straight line misses over that interval), and test the sign of the
+    range along the observed line of sight.
+    """
+    if not observations:
+        return False
+    o = min(observations, key=lambda ob: abs(ob.epoch - fit.epoch))
+    s = np.asarray(fit.state, dtype=float)
+    r = s[:3] + s[3:6] * (o.epoch - fit.epoch)
+    rho_hat = np.asarray(o.rho_hat, dtype=float).ravel()
+    return float(rho_hat @ (r - np.asarray(o.observer_position, dtype=float).ravel())) <= 0.0
+
+
+def _pick_best_root(candidates, min_r_au, observations=None):
     """Pick the best converged candidate from a list of LM results.
 
     "Best" means smallest χ² among candidates that
 
-    1. report ``flag == 0`` (LM converged), and
-    2. have heliocentric distance > ``min_r_au`` (physical orbit).
+    1. report ``flag == 0`` (LM converged),
+    2. are not behind the observer (when ``observations`` is given;
+       a mirrored orbit, #613), and
+    3. have heliocentric distance > ``min_r_au`` (physical orbit).
 
-    Returns None if no candidate satisfies (1); in that case the caller
-    typically retries at a larger LM budget. If (1) is met but (2)
-    isn't, the smallest-χ² convergent root is still returned (better
+    Returns None if no candidate satisfies (1) and (2); in that case the
+    caller typically retries at a larger LM budget. If those are met but
+    (3) isn't, the smallest-χ² remaining root is still returned (better
     than nothing).
     """
     converged = [c for c in candidates if c.flag == 0]
+    if observations is not None:
+        converged = [c for c in converged if not _behind_observer(c, observations)]
     if not converged:
         return None
     sane = [c for c in converged if (c.state[0] ** 2 + c.state[1] ** 2 + c.state[2] ** 2) > min_r_au**2]
@@ -1205,17 +1282,17 @@ def do_fit(
 
     try:
         candidates = [_run_fit(assist_ephem, soln, obs, engine, screen_iter_max, conv_frac) for soln in safe]
-        x = _pick_best_root(candidates, min_r_helio_AU)
+        x = _pick_best_root(candidates, min_r_helio_AU, obs)
         if x is None and deferred:
             candidates += [
                 _run_fit(assist_ephem, soln, obs, engine, screen_iter_max, conv_frac) for soln in deferred
             ]
-            x = _pick_best_root(candidates, min_r_helio_AU)
+            x = _pick_best_root(candidates, min_r_helio_AU, obs)
         if x is None:
             candidates = [
                 _run_fit(assist_ephem, soln, obs, engine, full_iter_max, conv_frac) for soln in solns
             ]
-            x = _pick_best_root(candidates, min_r_helio_AU)
+            x = _pick_best_root(candidates, min_r_helio_AU, obs)
     finally:
         set_ias15_adaptive_mode(saved_mode)
 
@@ -1231,7 +1308,7 @@ def do_fit(
         if bk_seed.flag == 0:
             cand = _run_fit(assist_ephem, bk_seed, obs, engine, full_iter_max, conv_frac)
             candidates.append(cand)
-            if cand.flag == 0:
+            if cand.flag == 0 and not _behind_observer(cand, obs):
                 x = cand
 
     if x is None:
@@ -1407,13 +1484,26 @@ def _orbitfit(
         initial_guess = initial_guess[
             initial_guess[primary_id_column_name] == data[primary_id_column_name][0]
         ]
+        obj_id = data[primary_id_column_name][0]
         if len(initial_guess) == 0:
-            raise ValueError(
-                f"Initial guess data does not contain any rows for {primary_id_column_name} = {data[primary_id_column_name][0]}"
-            )
-        if initial_guess["flag"] != 0:
-            logger.debug("Initial guess data is from a failed run. Using default initial guess.")
+            # An object new since the guess file was written (for example,
+            # yesterday's results used as guesses for today's observations) is
+            # fitted from scratch, like one whose guess comes from a failed fit.
+            # It must not abort the whole run.
+            logger.info(f"No initial guess for {obj_id}. Using default initial guess.")
             initial_guess = None
+        else:
+            if len(initial_guess) > 1:
+                # Several rows for one object: use the first converged one.
+                converged = initial_guess[initial_guess["flag"] == 0]
+                logger.warning(
+                    f"Initial guess data has {len(initial_guess)} rows for {obj_id}. "
+                    f"Using the first{' converged' if len(converged) else ''} one."
+                )
+                initial_guess = converged[:1] if len(converged) else initial_guess[:1]
+            if initial_guess["flag"][0] != 0:
+                logger.debug("Initial guess data is from a failed run. Using default initial guess.")
+                initial_guess = None
 
     if not _is_valid_data(data):  # checks data being supplied to c++ code is valid
         output = create_empty_result(id=data[primary_id_column_name][0], dtypes=_RESULT_DTYPES)
@@ -1667,6 +1757,7 @@ def _orbitfit(
         if not success:
             _warn_if_short_arc(jds, data[primary_id_column_name][0])
         cov_matrix = tuple(res.cov[i] for i in range(36)) if success else (np.nan,) * 36
+        nongrav_cov_cols = _nongrav_cov_row(res, nongrav_names, success, per_arc)
         nongrav_cols = ()
         if nongrav_names:
             # Report each parameter only if it was actually adopted (its bit is set
@@ -1718,6 +1809,7 @@ def _orbitfit(
                 )
                 + cov_matrix  # Flat covariance matrix
                 + outcome.as_row(res.flag)  # the outcome columns
+                + nongrav_cov_cols  # joint covariance + g(r), when fit_nongrav
                 + nongrav_cols  # non-grav params + uncertainties (issue #351), when fit_nongrav
                 + per_arc_cols  # later-arc amplitudes (comet linkage), when per_arc
                 + (obs_hash, nobs_fit)  # obs fingerprint (issue #419)
@@ -1785,7 +1877,12 @@ def orbitfit(
         parsimonious non-grav model that is well-conditioned and statistically
         significant is adopted (the A1/A2/A3 columns are all present, with only the
         adopted params filled and the rest NaN). For each fitted param an ``a{n}``
-        value and ``a{n}_unc`` 1-sigma column (au/day^2) are added to the result.
+        value and ``a{n}_unc`` 1-sigma column (au/day^2) are added to the result,
+        with the rest of the joint covariance: ``cov_0_a{n}`` .. ``cov_5_a{n}``
+        (covariance with the state, always in the BCART_EQ basis), ``cov_a{n}_a{m}``
+        for each pair of fitted params, and the g(r) law (``gr_alpha`` .. ``gr_r0``).
+        ``predict`` and ``propagate`` use them, so predicted uncertainties include
+        the non-grav params and their correlation with the state.
         Cartesian engine only; params weakly constrained on short arcs are reported
         as NaN (issue #351).
     nongrav_auto_thresholds : NongravAutoThresholds, optional
@@ -1971,6 +2068,47 @@ def _update_mahalanobis(prior_fit, updated_fit):
         return np.inf
 
 
+def _old_obs_chi2(ephem, fit, old_obs):
+    """Weighted chi^2 of the optical position residuals of ``old_obs`` at ``fit``'s
+    state, with the same diagonal weights as the fit (1/ra_unc^2, 1/dec_unc^2).
+    Rate rows of streaks and radar rows are not included."""
+    rows = residuals_at_state(ephem, fit, old_obs, np.zeros((6, 6)))
+    chi2 = 0.0
+    for ob, r in zip(old_obs, rows):
+        if type(ob.observation_type).__name__ == "RadarObservation":
+            continue
+        chi2 += (r[0] / ob.ra_unc) ** 2 + (r[1] / ob.dec_unc) ** 2
+    return chi2
+
+
+def _old_obs_quadratic_excess(ephem, prior_fit, updated_fit, old_obs):
+    """How far the old observations' chi^2 at the updated state exceeds the
+    quadratic model of it that the update assumes.
+
+    The update replaces the old observations by the prior, i.e. by the quadratic
+    chi2_old(x) ~ chi2_old(x0) + (x - x0)^T P0^-1 (x - x0) about the prior state x0.
+    This returns chi2_old(x1) - [chi2_old(x0) + dx^T P0^-1 dx] at the updated state
+    x1. It is near zero when the quadratic model holds and large when it does not,
+    even when the move itself is small in prior standard deviations: on short arcs
+    the old observations' chi^2 can rise by hundreds while the Mahalanobis distance
+    of the move stays near sqrt(6). The cost is one residual pass over the old
+    observations at each of the two states, with no iterations."""
+    dx = np.array(updated_fit.state) - np.array(prior_fit.state)
+    P0 = np.array(list(prior_fit.cov)).reshape(6, 6)
+    try:
+        quad = float(dx @ np.linalg.solve(P0, dx))
+    except np.linalg.LinAlgError:
+        return np.inf
+    return _old_obs_chi2(ephem, updated_fit, old_obs) - (_old_obs_chi2(ephem, prior_fit, old_obs) + quad)
+
+
+def _rows_not_in(data, subset):
+    """Rows of ``data`` whose fit-relevant columns match no row of ``subset``."""
+    sub_keys = set(_obs_row_keys(subset, subset.dtype.names))
+    keys = _obs_row_keys(data, data.dtype.names)
+    return data[np.array([k not in sub_keys for k in keys], dtype=bool)]
+
+
 def sequential_update(
     prior,
     new_data,
@@ -1980,6 +2118,7 @@ def sequential_update(
     weight_data=False,
     debias_data=False,
     max_update_sigma=4.0,
+    max_chi2_excess=1.0,
     iter_max=100,
     primary_id_column_name="provID",
     conv_frac=0.0,
@@ -2012,6 +2151,14 @@ def sequential_update(
         Nonlinearity gate. If the update moves the state more than this many prior
         standard deviations (Mahalanobis), fall back to a full refit over
         ``all_data`` when provided, else flag the result (flag=8).
+    max_chi2_excess : float or None
+        Second nonlinearity gate, applied when ``all_data`` is given. The old
+        observations (``all_data`` minus ``new_data``) are evaluated at the prior
+        and updated states. If their chi^2 at the updated state exceeds the
+        quadratic prediction chi2_old(x0) + dx^T P0^-1 dx by more than this, the
+        update falls back to a full refit. This catches short-arc priors whose
+        chi^2 surface is far from quadratic, which the Mahalanobis gate misses.
+        None disables it.
     iter_max : int
         LM iteration cap.
 
@@ -2049,6 +2196,20 @@ def sequential_update(
         if fallback is not None:
             return fallback
         seq.flag = 8  # nonlinear update, no full-obs set supplied to refit
+        return seq
+
+    # Second gate: the old observations' chi^2 must follow the quadratic model the
+    # prior stands for. Needs the old observations, so only when all_data is given.
+    if max_chi2_excess is not None and all_data is not None:
+        old_rows = _rows_not_in(all_data, new_data)
+        if len(old_rows) > 0:
+            old_obs = _observations_for_update(
+                old_rows, cache_dir, weight_data, bias_dict, primary_id_column_name
+            )
+            if _old_obs_quadratic_excess(ephem, prior_fit, seq, old_obs) > max_chi2_excess:
+                fallback = _full_refit()
+                if fallback is not None:
+                    return fallback
     return seq
 
 
@@ -2122,6 +2283,7 @@ def incremental_orbitfit(
     weight_data=False,
     debias=False,
     max_update_sigma=4.0,
+    max_chi2_excess=1.0,
     iod="auto",
     engine="cartesian",
     num_workers=1,
@@ -2161,6 +2323,8 @@ def incremental_orbitfit(
         Veres (2017) weighting / MPC debiasing, as in ``orbitfit``.
     max_update_sigma : float
         Nonlinearity gate passed to :func:`sequential_update`.
+    max_chi2_excess : float or None
+        Old-observation chi^2 gate passed to :func:`sequential_update`.
 
     Returns
     -------
@@ -2173,7 +2337,7 @@ def incremental_orbitfit(
 
     pid = primary_id_column_name
     out_dtype = _get_result_dtypes(pid)
-    prior_by_id = {row[pid]: row for row in np.atleast_1d(prior_catalog)} if prior_catalog is not None else {}
+    prior_by_id = _prior_rows_by_id(np.atleast_1d(prior_catalog), pid) if prior_catalog is not None else {}
     prior_obs_by_id = _group_by_id(prior_obs, pid)
 
     routing = Counter()
@@ -2204,6 +2368,7 @@ def incremental_orbitfit(
                     weight_data=weight_data,
                     debias_data=debias,
                     max_update_sigma=max_update_sigma,
+                    max_chi2_excess=max_chi2_excess,
                     primary_id_column_name=primary_id_column_name,
                     conv_frac=conv_frac,
                 )
