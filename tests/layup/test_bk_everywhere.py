@@ -16,7 +16,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from layup.constants import MU_SUN
+from layup.constants import FLAG_DID_NOT_CONVERGE, MU_SUN
 from layup.orbitfit import _run_fit
 from layup.routines import (
     FitResult,
@@ -124,6 +124,11 @@ def test_engine_sweep_well_arced_cases(case_name):
 
     assert cart_res.flag == 0, f"[{case_name}] Cartesian flag={cart_res.flag}"
     assert bk_res.flag == 0, f"[{case_name}] BK flag={bk_res.flag}"
+    # Both engines say how they converged (1 step, 2 chi-square gain, 3 stall,
+    # 4 iteration limit at a minimum), with the gain at the reported state.
+    for res in (cart_res, bk_res):
+        assert res.exit_reason in (1, 2, 3, 4), f"[{case_name}] exit_reason={res.exit_reason}"
+        assert res.gain_gn >= 0.0
 
     cart_drift = np.linalg.norm(np.asarray(cart_res.state)[:3] - truth[:3])
     bk_drift = np.linalg.norm(np.asarray(bk_res.state)[:3] - truth[:3])
@@ -163,6 +168,11 @@ def test_bk_beats_cartesian_on_short_arc_distant(case_name):
 
     assert cart_res.flag == 0, f"[{case_name}] Cartesian flag={cart_res.flag}"
     assert bk_res.flag == 0, f"[{case_name}] BK flag={bk_res.flag}"
+    # Both engines say how they converged (1 step, 2 chi-square gain, 3 stall,
+    # 4 iteration limit at a minimum), with the gain at the reported state.
+    for res in (cart_res, bk_res):
+        assert res.exit_reason in (1, 2, 3, 4), f"[{case_name}] exit_reason={res.exit_reason}"
+        assert res.gain_gn >= 0.0
 
     cart_drift = np.linalg.norm(np.asarray(cart_res.state)[:3] - truth[:3])
     bk_drift = np.linalg.norm(np.asarray(bk_res.state)[:3] - truth[:3])
@@ -196,10 +206,20 @@ def test_engine_sweep_produces_method_strings():
     assert bk_res.method == "bk_native"
 
 
-# A 3-observation BK fit is exactly determined: ndof = 2*3 - 6 = 0.  These
-# well-conditioned short-arc cases converge, so they exercise the ndof == 0
+# A 3-observation BK fit is exactly determined: ndof = 2*3 - 6 = 0.  Three
+# observations spread over a 30- or 60-day arc (first, middle, last of the
+# case) pin a minimum, so these fits converge and exercise the ndof == 0
 # branch of the reduced-chi2 quality gate.
-_NDOF_ZERO_CASES = ["mainbelt_2.5AU_arc_000.04d", "mainbelt_3.5AU_arc_000.04d"]
+_NDOF_ZERO_CASES = ["mainbelt_2.5AU_arc_030.00d", "mainbelt_3.5AU_arc_060.00d"]
+
+
+def _three_observation_case(case_name: str) -> dict:
+    """The case with its observations cut to the first, middle and last."""
+    case = dict(_load_case(case_name))
+    full = case["observations"]
+    n = len(full)
+    case["observations"] = [full[0], full[n // 2], full[n - 1]]
+    return case
 
 
 @pytest.mark.parametrize("case_name", _NDOF_ZERO_CASES)
@@ -209,7 +229,7 @@ def test_bk_native_ndof_zero_not_spuriously_flagged(case_name):
     not be downgraded to flag 2 by an inf comparison -- the gate is skipped
     when ndof == 0."""
     ephem = get_ephem(CACHE)
-    case = _load_case(case_name)
+    case = _three_observation_case(case_name)
     obs = _build_observations(case)
     assert len(obs) == 3  # guards the premise: this really is the ndof==0 case
     seed = _truth_seed(case)
@@ -218,6 +238,33 @@ def test_bk_native_ndof_zero_not_spuriously_flagged(case_name):
     assert result.ndof == 0
     assert result.csq > 0.0  # noisy obs -> nonzero residual, so csq/0 would be +inf
     assert result.flag == 0, f"ndof==0 fit spuriously flagged {result.flag} (csq={result.csq})"
+
+
+# Three observations within one hour do NOT pin a minimum near the truth:
+# chi-square keeps falling as the orbit runs outward (given 5,000 iterations
+# the 2.5 au case reaches 14 au, the 3.5 au case 133 au).  Before the damping
+# loop was corrected these fits reported flag 0 at
+# whatever state the growing damping froze them in.  They must now report
+# that they did not converge -- and still never flag 2 through csq / 0.
+_NDOF_ZERO_UNCONSTRAINED = ["mainbelt_2.5AU_arc_000.04d", "mainbelt_3.5AU_arc_000.04d"]
+
+
+@pytest.mark.parametrize("case_name", _NDOF_ZERO_UNCONSTRAINED)
+def test_bk_native_ndof_zero_unconstrained_does_not_claim_convergence(case_name):
+    ephem = get_ephem(CACHE)
+    case = _load_case(case_name)
+    obs = _build_observations(case)
+    assert len(obs) == 3
+
+    result = run_bk_native_fit(ephem, _truth_seed(case), obs, MU_SUN)
+    assert result.ndof == 0
+    assert result.flag == FLAG_DID_NOT_CONVERGE, (
+        f"a one-hour, three-observation arc has no minimum near the truth, "
+        f"yet the fit returned flag {result.flag}"
+    )
+    # It ran out of iterations, still predicting a real decrease.
+    assert result.exit_reason == 5
+    assert result.gain_gn >= 1e-3
 
 
 # ---------------------------------------------------------------------------

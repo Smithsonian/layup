@@ -46,6 +46,13 @@ namespace orbit_fit
         bool per_arc = false;
         double a1_arc2 = 0.0, a2_arc2 = 0.0, a3_arc2 = 0.0;
         double a1_arc2_unc = 0.0, a2_arc2_unc = 0.0, a3_arc2_unc = 0.0;
+        // How the Levenberg-Marquardt loop ended (the LM_EXIT_* codes in
+        // orbit_fit.cpp), the decrease in chi-square g^T N^-1 g that the
+        // undamped step predicts at the reported state (-1 if never computed),
+        // and the number of consecutive rejected trials when the loop ended.
+        int exit_reason = 0;
+        double gain_gn = -1.0;
+        int n_rej = 0;
     } FitResult;
 
     static void orbit_fit_result_bindings(py::module &m)
@@ -76,7 +83,16 @@ namespace orbit_fit
             .def_readwrite("a3_arc2", &orbit_fit::FitResult::a3_arc2, "Later-arc (arc B) A3 (au/day^2)")
             .def_readwrite("a1_arc2_unc", &orbit_fit::FitResult::a1_arc2_unc, "1-sigma uncertainty on arc-B A1")
             .def_readwrite("a2_arc2_unc", &orbit_fit::FitResult::a2_arc2_unc, "1-sigma uncertainty on arc-B A2")
-            .def_readwrite("a3_arc2_unc", &orbit_fit::FitResult::a3_arc2_unc, "1-sigma uncertainty on arc-B A3");
+            .def_readwrite("a3_arc2_unc", &orbit_fit::FitResult::a3_arc2_unc, "1-sigma uncertainty on arc-B A3")
+            .def_readwrite("exit_reason", &orbit_fit::FitResult::exit_reason,
+                           "How the iteration ended: 0 unknown, 1 step below tolerance, 2 predicted "
+                           "chi-square decrease below 1e-6, 3 stall exit, 4 iteration limit at a minimum, "
+                           "5 iteration limit, 6 seed could not be evaluated")
+            .def_readwrite("gain_gn", &orbit_fit::FitResult::gain_gn,
+                           "Chi-square decrease g^T N^-1 g predicted by the undamped step at the reported "
+                           "state (-1 if not computed)")
+            .def_readwrite("n_rej", &orbit_fit::FitResult::n_rej,
+                           "Consecutive rejected trial steps when the iteration ended");
     }
 
 } // namespace orbit_fit
