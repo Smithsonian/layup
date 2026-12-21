@@ -134,6 +134,12 @@ This writes the best-fit barycentric Cartesian orbit and its covariance to
 ``demo_orbitfit_output.csv``. Supported input formats are ``MPC80col``,
 ``ADES_csv``, ``ADES_psv``, ``ADES_xml``, and ``ADES_hdf5``.
 
+A fit can also start from an existing orbit, such as a catalogue orbit, given
+with ``-g``. Its result is reported at the epoch of that orbit. When that epoch
+lies outside the observed arc, Layup fits at the middle observation, where the
+problem is well conditioned, and then propagates the result to the requested
+epoch. ``--fit-epoch guess`` turns this off.
+
 Convert and predict
 ^^^^^^^^^^^^^^^^^^^
 
