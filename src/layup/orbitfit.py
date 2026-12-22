@@ -665,12 +665,18 @@ def _transmitter_code(value):
     """The transmitter station code in ``value``, or "" when it is blank or missing.
 
     An all-blank ``trx`` column can be read as floats, so NaN counts as missing,
-    as does the string "nan".
+    as does the string "nan". A whole-number float is written as an integer.
     """
     if value is None:
         return ""
-    if isinstance(value, (float, np.floating)) and np.isnan(value):
-        return ""
+    if isinstance(value, (float, np.floating)):
+        if np.isnan(value):
+            return ""
+        # A code read as a number (-14.0 for "-14"). The readers keep these
+        # columns as text, so this only covers arrays built some other way; a
+        # leading zero lost in such an array cannot be recovered here.
+        if float(value).is_integer():
+            return str(int(value))
     code = str(value).strip()
     return "" if code.lower() == "nan" else code
 
@@ -753,8 +759,15 @@ def _use_star_astrometry(data):
     data : numpy structured array
         The object data with the ra and dec values replaced by the star's astrometry.
     """
-    data["ra"] = data["raStar"] + (data["deltaRA"] / 3600) / np.cos(data["decStar"] * np.pi / 180.0)
-    data["dec"] = data["decStar"] + (data["deltaDec"] / 3600)
+    delta_ra = data["deltaRA"] if _is_finite_value(data["deltaRA"]) else 0.0
+    delta_dec = data["deltaDec"] if _is_finite_value(data["deltaDec"]) else 0.0
+    if not (_is_finite_value(data["deltaRA"]) and _is_finite_value(data["deltaDec"])):
+        logger.warning(
+            "Occultation row at %s has a blank deltaRA or deltaDec; taking the blank offset as 0.",
+            data["obsTime"] if "obsTime" in data.dtype.names else "unknown time",
+        )
+    data["ra"] = data["raStar"] + (delta_ra / 3600) / np.cos(data["decStar"] * np.pi / 180.0)
+    data["dec"] = data["decStar"] + (delta_dec / 3600)
     return data
 
 
@@ -1693,9 +1706,9 @@ def _orbitfit(
         ):
             return _carry_forward_result(initial_guess, _RESULT_DTYPES)
 
-        # Accommodate occultation measurements. These measurements are implied when
-        # the "ra" and "dec" columns are None. In this case, we will use the "starra"
-        # and "stardec" columns. Radar rows have no ra/dec and are skipped.
+        # Accommodate occultation measurements. These are rows whose "ra" and "dec"
+        # are blank (NaN) and that carry the occulted star's position. Their ra and
+        # dec are filled from "raStar", "decStar", "deltaRA", and "deltaDec". Radar rows have no ra/dec and are skipped.
         for d in data:
             if radar_columns_present and _is_radar(d, column_names):
                 continue

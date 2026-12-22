@@ -211,3 +211,28 @@ def test_blank_transmitter_code_uses_the_receiver(blank):
 
     assert _transmitter_code(blank) == ""
     assert _transmitter_code(" -14 ") == "-14"
+
+
+def test_transmitter_code_read_as_a_float_is_written_as_an_integer():
+    from layup.orbitfit import _transmitter_code
+
+    assert _transmitter_code(-14.0) == "-14"
+    assert _transmitter_code(np.float64(253.0)) == "253"
+
+
+def test_csv_reader_keeps_radar_station_codes_as_text(tmp_path):
+    """Blank trx on optical rows must not turn the column into floats."""
+    from layup.utilities.file_io.CSVReader import CSVDataReader
+
+    path = tmp_path / "mixed.csv"
+    path.write_text(
+        "provID,obsTime,stn,trx,rcv,delay\n"
+        "A,2020-01-01T00:00:00Z,005,,,\n"
+        "A,2020-01-02T00:00:00Z,253,-14,253,1.0e7\n"
+        "A,2020-01-03T00:00:00Z,253,005,253,1.0e7\n"
+    )
+    rows = CSVDataReader(str(path), primary_id_column_name="provID").read_rows()
+    from layup.orbitfit import _transmitter_code
+
+    assert [_transmitter_code(t) for t in rows["trx"]] == ["", "-14", "005"]
+    assert str(rows["stn"][0]) == "005"

@@ -20,7 +20,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import pandas as pd
 
-from layup.utilities.file_io.ObjectDataReader import ObjectDataReader
+from layup.utilities.file_io.ObjectDataReader import _RADAR_STATION_COLUMNS, ObjectDataReader
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +107,10 @@ class ADESXMLDataReader(ObjectDataReader):
         fixed_dtypes = {self._primary_id_column_name: str}
         if self._station_column_name is not None:
             fixed_dtypes[self._station_column_name] = str
+        # Radar transmitter and receiver station codes are identifiers too. Read
+        # as numbers, "-14" would become -14.0 and "005" would become 5.
+        for col in _RADAR_STATION_COLUMNS:
+            fixed_dtypes.setdefault(col, str)
         return fixed_dtypes
 
     def _records_to_array(self, records):

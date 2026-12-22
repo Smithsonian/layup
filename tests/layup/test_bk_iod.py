@@ -356,3 +356,63 @@ def test_bk_iod_csq_matches_its_linear_system(sigmas_arcsec):
     csq_ref, csq_bug = _bk_reference_csq(obs, epoch)
     assert abs(csq_bug - csq_ref) > 1e-3 * csq_ref, "test arc does not separate the two residuals"
     assert res.csq == pytest.approx(csq_ref, rel=1e-6)
+
+
+def _with_offset(obs, k, d_ra, d_dec, sig_ra, sig_dec, tilt_deg=0.0):
+    """Copy of ``obs`` with observation k moved by (d_ra cos(dec), d_dec) radians and
+    every observation given uncertainties (sig_ra, sig_dec) radians.
+
+    The whole geometry (directions and observer states) is first rotated about
+    the y axis by ``tilt_deg``, which carries the equatorial arc toward the north
+    pole. Two-body motion about the Sun is unchanged by a rotation.
+    """
+    t = np.radians(tilt_deg)
+    rot = np.array([[np.cos(t), 0.0, -np.sin(t)], [0.0, 1.0, 0.0], [np.sin(t), 0.0, np.cos(t)]])
+    out = []
+    for i, o in enumerate(obs):
+        rh = rot @ np.asarray(o.rho_hat)
+        ra, dec = np.arctan2(rh[1], rh[0]), np.arcsin(rh[2])
+        if i == k:
+            ra, dec = ra + d_ra / np.cos(dec), dec + d_dec
+        new = Observation.from_astrometry_with_id(
+            "synthetic",
+            float(ra),
+            float(dec),
+            float(o.epoch),
+            list(rot @ np.asarray(o.observer_position)),
+            list(rot @ np.asarray(o.observer_velocity)),
+        )
+        new.ra_unc, new.dec_unc = sig_ra, sig_dec
+        out.append(new)
+    return out
+
+
+@pytest.mark.parametrize("tilt_deg", [0.0, 40.0, 75.0])
+def test_bk_iod_weights_follow_ra_and_dec(tilt_deg):
+    """A shift in the poorly measured coordinate must move the seed far less than
+    the same shift in the well measured one.
+
+    This checks the weights by their effect, not by re-deriving them. With the
+    RA and Dec weights on the wrong tangent-plane axes the ordering reverses.
+    A tilt of 75 deg puts the arc near Dec 75 deg, past the 64 deg where the
+    fiducial axes are built from the x axis instead of the pole.
+    """
+    obs, _, mid = _synthetic_arc(42.0, 30.0, n_obs=9, incl_deg=5.0)
+    epoch = float(obs[mid].epoch)
+    k, shift = 2, 1.0 / 206265.0
+    good, poor = 0.01 / 206265.0, 1.0 / 206265.0
+
+    def seed(d_ra, d_dec, sig_ra, sig_dec):
+        res = run_bk_iod(_with_offset(obs, k, d_ra, d_dec, sig_ra, sig_dec, tilt_deg), epoch, MU_SUN)
+        assert res.flag == 0
+        return np.asarray(res.state[:3])
+
+    ratios = []
+    for sig_ra, sig_dec in ((good, poor), (poor, good)):
+        base = seed(0.0, 0.0, sig_ra, sig_dec)
+        moved_dec = np.linalg.norm(seed(0.0, shift, sig_ra, sig_dec) - base)
+        moved_ra = np.linalg.norm(seed(shift, 0.0, sig_ra, sig_dec) - base)
+        ratios.append((moved_dec / moved_ra, moved_ra / moved_dec))
+    # Precise RA and poor Dec: moving Dec matters much less than moving RA; then the reverse.
+    assert ratios[0][0] < 0.1
+    assert ratios[1][1] < 0.1

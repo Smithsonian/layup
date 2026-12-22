@@ -19,6 +19,10 @@ import sys
 
 import numpy as np
 
+# ADES radar station columns (transmitter, receiver) and the stnTx alias. Readers
+# keep them as text, like the station column, because they are identifiers.
+_RADAR_STATION_COLUMNS = ("trx", "rcv", "stnTx")
+
 
 class ObjectDataReader(abc.ABC):
     """The base class for reading in the object data."""

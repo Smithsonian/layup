@@ -32,3 +32,11 @@ def test_star_astrometry_fills_ra_dec_in_place():
     dec_star = 8.106172251
     assert data["ra"][0] == np.float64(27.734817983 + (0.36 / 3600) / np.cos(np.radians(dec_star)))
     assert data["dec"][0] == np.float64(dec_star - 0.18 / 3600)
+
+
+def test_blank_offset_is_taken_as_zero():
+    data = _rows((np.nan, np.nan, np.nan, -0.18, 27.734817983, 8.106172251))
+    assert _is_occultation(data[0])
+    _use_star_astrometry(data[0])
+    assert data["ra"][0] == np.float64(27.734817983)
+    assert np.isfinite(data["dec"][0])
