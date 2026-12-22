@@ -502,3 +502,82 @@ def test_convert_vectorized_matches_rowwise():
 
     bcom_elliptic = CSVDataReader(get_test_filepath("BCOM.csv")).read_rows()[:-1]
     check(attach_spd_cov(bcom_elliptic), ["KEP", "BCART_EQ", "BCART"], with_cov=True)
+
+
+# ---------------------------------------------------------------------------
+# Angle edge cases: exact zeros in atan2 and polar orbits
+# ---------------------------------------------------------------------------
+
+_MU = 0.00029591220828559104
+
+
+def _perihelion_state(q, e, incl, node, argperi, ta=0.0):
+    """Heliocentric state at true anomaly ``ta``, built from closed-form elements."""
+    p = q * (1 + e)
+    r = p / (1 + e * np.cos(ta))
+    u = argperi + ta
+    cn, sn, ci, si = np.cos(node), np.sin(node), np.cos(incl), np.sin(incl)
+    pos_hat = np.array(
+        [cn * np.cos(u) - sn * np.sin(u) * ci, sn * np.cos(u) + cn * np.sin(u) * ci, np.sin(u) * si]
+    )
+    perp_hat = np.array(
+        [-cn * np.sin(u) - sn * np.cos(u) * ci, -sn * np.sin(u) + cn * np.cos(u) * ci, np.cos(u) * si]
+    )
+    h = np.sqrt(_MU * p)
+    vel = (_MU / h) * e * np.sin(ta) * pos_hat + (h / r) * perp_hat
+    return r * pos_hat, vel
+
+
+def test_atan2_checkzero_is_zero_only_when_both_are_zero():
+    from layup.utilities.orbit_conversion import atan2_checkzero
+
+    assert float(atan2_checkzero(0.0, -0.2)) == pytest.approx(np.pi)  # aphelion
+    assert float(atan2_checkzero(1.0, 0.0)) == pytest.approx(np.pi / 2)  # node at 90 deg
+    assert float(atan2_checkzero(0.0, 0.3)) == 0.0
+    assert float(atan2_checkzero(0.0, 0.0)) == 0.0
+
+
+def test_cometary_at_exact_aphelion():
+    """At aphelion e sin(f) is exactly 0; the true anomaly must be 180 deg, not 0."""
+    from layup.utilities.orbit_conversion import universal_cometary
+
+    q, e = 1.0, 0.2
+    Q = q * (1 + e) / (1 - e)
+    v = np.sqrt(_MU * q * (1 + e)) / Q
+    # Perihelion along +x, so aphelion is at -x with the velocity along -y.
+    q_out, e_out, _, _, argperi, tp = universal_cometary(_MU, -Q, 0.0, 0.0, 0.0, -v, 0.0, 0.0)
+    period = 2 * np.pi * np.sqrt((q / (1 - e)) ** 3 / _MU)
+    assert float(q_out) == pytest.approx(q, rel=1e-12)
+    assert float(e_out) == pytest.approx(e, rel=1e-12)
+    assert np.cos(float(argperi)) == pytest.approx(1.0, abs=1e-12)
+    assert float(tp) == pytest.approx(-period / 2, rel=1e-10)
+
+
+def test_cometary_node_at_exactly_90_deg():
+    """h = (h_x, 0, h_z) puts the node at exactly 90 deg."""
+    from layup.utilities.orbit_conversion import universal_cometary
+
+    # Position along +y with velocity in the y-z plane: h is along +x.
+    _, _, incl, node, _, _ = universal_cometary(_MU, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0172, 0.0)
+    assert np.degrees(float(node)) == pytest.approx(90.0)
+    assert np.degrees(float(incl)) == pytest.approx(90.0)
+
+
+@pytest.mark.parametrize("incl_deg", [90.0, 89.999999, 30.0, 150.0])
+def test_argperi_for_polar_and_near_polar_orbits(incl_deg):
+    """r sin(u) must not divide by cos(i): a polar orbit keeps its argument of perihelion."""
+    from layup.convert import _bcart_eq_to_elements
+    from layup.utilities.orbit_conversion import universal_cometary
+
+    q, e, node, argperi = 1.0, 0.2, np.radians(45.0), np.radians(30.0)
+    pos, vel = _perihelion_state(q, e, np.radians(incl_deg), node, argperi, ta=np.radians(40.0))
+
+    out = universal_cometary(_MU, *pos, *vel, 0.0)
+    assert np.degrees(float(out[2])) == pytest.approx(incl_deg, abs=1e-8)
+    assert np.degrees(float(out[3])) == pytest.approx(45.0, abs=1e-8)
+    assert np.degrees(float(out[4])) % 360 == pytest.approx(30.0, abs=1e-8)
+
+    vec = _bcart_eq_to_elements(
+        _MU, [np.array([c]) for c in pos], [np.array([c]) for c in vel], np.array([0.0]), True
+    )
+    assert np.degrees(vec[4, 0]) % 360 == pytest.approx(30.0, abs=1e-8)

@@ -277,3 +277,142 @@ def test_bk_iod_covariance_is_positive_definite():
     assert np.allclose(cov, cov.T, rtol=1e-8, atol=0.0), "covariance is not symmetric"
     assert np.all(np.diag(cov) > 0.0), "covariance has a non-positive variance"
     assert np.all(np.linalg.eigvalsh(cov) > 0.0), "covariance is not positive definite"
+
+
+# ---------------------------------------------------------------------------
+# The diagnostic chi-square and the per-axis weights
+# ---------------------------------------------------------------------------
+
+_C_AU_PER_DAY = 299792458.0 * 86400.0 / 149597870700.0
+
+
+def _bk_reference_csq(obs, epoch):
+    """Rebuild run_bk_iod's linear system in numpy and return (csq, csq_with_unscaled_p).
+
+    The second value is what the residual gives if it is evaluated with the
+    parameters after the s-division, which is the bug this guards against.
+    """
+    rho = np.array([np.asarray(o.rho_hat) for o in obs])
+    r_obs = np.array([np.asarray(o.observer_position) for o in obs])
+    n0 = rho.sum(axis=0)
+    n0 /= np.linalg.norm(n0)
+    seed = np.array([0.0, 0.0, 1.0]) if abs(n0[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+    a = seed - seed.dot(n0) * n0
+    a /= np.linalg.norm(a)
+    b = np.cross(n0, a)
+
+    rows, rhs, w, ze_v = [], [], [], []
+    for o, rh, ro in zip(obs, rho, r_obs):
+        ze = ro.dot(n0)
+        t = (o.epoch + ze / _C_AU_PER_DAY) - epoch
+        x_obs, y_obs = rh.dot(a) / rh.dot(n0), rh.dot(b) / rh.dot(n0)
+        s_ra = o.ra_unc if o.ra_unc is not None else 1.0 / 206265.0
+        s_dec = o.dec_unc if o.dec_unc is not None else 1.0 / 206265.0
+        east = np.cross([0.0, 0.0, 1.0], rh)
+        east /= np.linalg.norm(east)
+        north = np.cross(rh, east)
+        for axis, obs_val, row in (
+            (a, x_obs, [1.0, 0.0, -(ro.dot(a) - x_obs * ze), t, 0.0]),
+            (b, y_obs, [0.0, 1.0, -(ro.dot(b) - y_obs * ze), 0.0, t]),
+        ):
+            pe, pn = axis.dot(east), axis.dot(north)
+            w.append((pe**2 + pn**2) / (pe**2 * s_ra**2 + pn**2 * s_dec**2))
+            rows.append(row)
+            rhs.append(obs_val)
+        ze_v += [ze, ze]
+    A, rhs, w, ze_v = np.array(rows), np.array(rhs), np.array(w), np.array(ze_v)
+
+    def solve(weights):
+        sw = np.sqrt(weights)
+        return np.linalg.lstsq(A * sw[:, None], rhs * sw, rcond=None)[0]
+
+    p = solve(w)
+    w2 = w / (1.0 - p[2] * ze_v) ** 2
+    p2 = solve(w2)
+    if np.all(np.isfinite(p2)) and p2[2] > 0:
+        p, w = p2, w2
+    s = np.sqrt(1.0 + p[0] ** 2 + p[1] ** 2)
+    p_div = p / np.array([1.0, 1.0, s, s, s])
+    return float(np.sum(w * (A @ p - rhs) ** 2)), float(np.sum(w * (A @ p_div - rhs) ** 2))
+
+
+@pytest.mark.parametrize("sigmas_arcsec", [None, (0.1, 1.0), (1.0, 0.1)])
+def test_bk_iod_csq_matches_its_linear_system(sigmas_arcsec):
+    """csq is the chi-square of the linear solution, with RA and Dec weights on the right axes.
+
+    A main-belt arc with the epoch at its first observation puts alpha and beta
+    well away from zero, so s = sqrt(1 + alpha^2 + beta^2) differs from 1 and a
+    residual evaluated with the s-divided parameters would show it.
+    """
+    obs, _, _ = _synthetic_arc(2.5, 20.0, n_obs=9, incl_deg=15.0)
+    if sigmas_arcsec is not None:
+        for o in obs:
+            o.ra_unc = sigmas_arcsec[0] / 206265.0
+            o.dec_unc = sigmas_arcsec[1] / 206265.0
+    epoch = float(obs[0].epoch)
+    res = run_bk_iod(obs, epoch, MU_SUN)
+    assert res.flag == 0
+
+    csq_ref, csq_bug = _bk_reference_csq(obs, epoch)
+    assert abs(csq_bug - csq_ref) > 1e-3 * csq_ref, "test arc does not separate the two residuals"
+    assert res.csq == pytest.approx(csq_ref, rel=1e-6)
+
+
+def _with_offset(obs, k, d_ra, d_dec, sig_ra, sig_dec, tilt_deg=0.0):
+    """Copy of ``obs`` with observation k moved by (d_ra cos(dec), d_dec) radians and
+    every observation given uncertainties (sig_ra, sig_dec) radians.
+
+    The whole geometry (directions and observer states) is first rotated about
+    the y axis by ``tilt_deg``, which carries the equatorial arc toward the north
+    pole. Two-body motion about the Sun is unchanged by a rotation.
+    """
+    t = np.radians(tilt_deg)
+    rot = np.array([[np.cos(t), 0.0, -np.sin(t)], [0.0, 1.0, 0.0], [np.sin(t), 0.0, np.cos(t)]])
+    out = []
+    for i, o in enumerate(obs):
+        rh = rot @ np.asarray(o.rho_hat)
+        ra, dec = np.arctan2(rh[1], rh[0]), np.arcsin(rh[2])
+        if i == k:
+            ra, dec = ra + d_ra / np.cos(dec), dec + d_dec
+        new = Observation.from_astrometry_with_id(
+            "synthetic",
+            float(ra),
+            float(dec),
+            float(o.epoch),
+            list(rot @ np.asarray(o.observer_position)),
+            list(rot @ np.asarray(o.observer_velocity)),
+        )
+        new.ra_unc, new.dec_unc = sig_ra, sig_dec
+        out.append(new)
+    return out
+
+
+@pytest.mark.parametrize("tilt_deg", [0.0, 40.0, 75.0])
+def test_bk_iod_weights_follow_ra_and_dec(tilt_deg):
+    """A shift in the poorly measured coordinate must move the seed far less than
+    the same shift in the well measured one.
+
+    This checks the weights by their effect, not by re-deriving them. With the
+    RA and Dec weights on the wrong tangent-plane axes the ordering reverses.
+    A tilt of 75 deg puts the arc near Dec 75 deg, past the 64 deg where the
+    fiducial axes are built from the x axis instead of the pole.
+    """
+    obs, _, mid = _synthetic_arc(42.0, 30.0, n_obs=9, incl_deg=5.0)
+    epoch = float(obs[mid].epoch)
+    k, shift = 2, 1.0 / 206265.0
+    good, poor = 0.01 / 206265.0, 1.0 / 206265.0
+
+    def seed(d_ra, d_dec, sig_ra, sig_dec):
+        res = run_bk_iod(_with_offset(obs, k, d_ra, d_dec, sig_ra, sig_dec, tilt_deg), epoch, MU_SUN)
+        assert res.flag == 0
+        return np.asarray(res.state[:3])
+
+    ratios = []
+    for sig_ra, sig_dec in ((good, poor), (poor, good)):
+        base = seed(0.0, 0.0, sig_ra, sig_dec)
+        moved_dec = np.linalg.norm(seed(0.0, shift, sig_ra, sig_dec) - base)
+        moved_ra = np.linalg.norm(seed(shift, 0.0, sig_ra, sig_dec) - base)
+        ratios.append((moved_dec / moved_ra, moved_ra / moved_dec))
+    # Precise RA and poor Dec: moving Dec matters much less than moving RA; then the reverse.
+    assert ratios[0][0] < 0.1
+    assert ratios[1][1] < 0.1

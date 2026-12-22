@@ -159,8 +159,31 @@ FitResult run_bk_iod(
         // pipeline applies the same fallback elsewhere.
         const double sigma_ra = obs.ra_unc.value_or(1.0 / 206265.0);
         const double sigma_dec = obs.dec_unc.value_or(1.0 / 206265.0);
-        const double w_x = 1.0 / (sigma_ra * sigma_ra);
-        const double w_y = 1.0 / (sigma_dec * sigma_dec);
+        // The tangent-plane axes are not RA and Dec: fid.a points toward the
+        // pole (Dec) and fid.b toward -RA, except near the pole, where fid.a is
+        // built from the x axis instead. Project the RA and Dec variances onto
+        // each axis through the local east and north directions. The x-y
+        // cross term is dropped, which is exact when sigma_ra == sigma_dec.
+        Eigen::Vector3d east = Eigen::Vector3d::UnitZ().cross(obs.rho_hat);
+        double w_x, w_y;
+        if (east.norm() > 1e-12)
+        {
+            east.normalize();
+            const Eigen::Vector3d north = obs.rho_hat.cross(east);
+            const double var_ra = sigma_ra * sigma_ra;
+            const double var_dec = sigma_dec * sigma_dec;
+            const double ae = fid.a.dot(east), an = fid.a.dot(north);
+            const double be = fid.b.dot(east), bn = fid.b.dot(north);
+            w_x = (ae * ae + an * an) / (ae * ae * var_ra + an * an * var_dec);
+            w_y = (be * be + bn * bn) / (be * be * var_ra + bn * bn * var_dec);
+        }
+        else
+        {
+            // Exactly at a celestial pole RA has no direction; use the mean.
+            const double var = 0.5 * (sigma_ra * sigma_ra + sigma_dec * sigma_dec);
+            w_x = 1.0 / var;
+            w_y = 1.0 / var;
+        }
 
         ze_v(i) = ze;
         t_v(i) = t_i;
@@ -319,8 +342,10 @@ FitResult run_bk_iod(
         }
     }
 
-    // Residual chi-square at the linear solution (for diagnostic only).
-    const Eigen::VectorXd resid = A * p - b;
+    // Residual chi-square at the linear solution (for diagnostic only). A is
+    // the s-scaled design matrix, so it pairs with the scaled parameters D p,
+    // not with p after the division above.
+    const Eigen::VectorXd resid = A * (d_diag.asDiagonal() * p) - b;
     double csq = 0.0;
     for (int k = 0; k < 2 * N; k++)
     {

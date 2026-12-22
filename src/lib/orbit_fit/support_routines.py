@@ -77,7 +77,8 @@ def mpctime2isotime(mpctimeStr, digits=4):
     if hrs >= 24:
         hrs -= 24
         day += 1  # Could mess up the number of days in the month
-    formatStr = "%4s-%2s-%02dT%02d:%02d:%02." + str(digits) + "f"
+    # Zero-pad the seconds to two integer digits so the strings sort in time order.
+    formatStr = "%4s-%2s-%02dT%02d:%02d:%0" + str(digits + 3) + "." + str(digits) + "f"
     isoStr = formatStr % (yr, mn, day, hrs, mins, secs)
     return isoStr
 

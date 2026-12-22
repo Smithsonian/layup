@@ -149,3 +149,90 @@ def test_is_valid_data_accepts_radar_without_radec():
     bad["delay"][0] = np.nan
     bad["doppler"][0] = np.nan
     assert not _is_valid_data(bad)
+
+
+# ---------------------------------------------------------------------------
+# Transmitter state: delays interpolated per object; blank trx read as floats
+# ---------------------------------------------------------------------------
+
+
+class _EpochObservatory:
+    """Stand-in observatory whose 'state' is the epoch it was asked for, so the
+    transmit epoch can be read straight back from txx."""
+
+    def obscodes_to_barycentric(self, data):
+        out = np.zeros(len(data), dtype=[(c, "f8") for c in ("x", "y", "z", "vx", "vy", "vz")])
+        out["x"] = data["et"]
+        return out
+
+
+def _tx_rows(ids, ets, delays_us, trx):
+    dtype = [
+        ("provID", "U8"),
+        ("stn", "U4"),
+        ("et", "f8"),
+        ("delay", "f8"),
+        ("trx", type(trx[0]) if trx else "f8"),
+    ]
+    arr = np.zeros(len(ids), dtype=dtype)
+    arr["provID"], arr["stn"], arr["et"], arr["delay"], arr["trx"] = (
+        ids,
+        ["253"] * len(ids),
+        ets,
+        delays_us,
+        trx,
+    )
+    return arr.view(np.recarray)
+
+
+def test_transmitter_delay_is_interpolated_within_each_object():
+    from layup.orbitfit import _append_transmitter_state
+
+    # Object A has a 10 s delay and a Doppler-only row; object B has a 300 s delay.
+    data = _tx_rows(
+        ["A", "A", "B"], [1000.0, 1100.0, 1050.0], [10e6, np.nan, 300e6], [np.nan, np.nan, np.nan]
+    )
+    out = _append_transmitter_state(data, _EpochObservatory(), id_column="provID")
+    assert list(out["txx"]) == pytest.approx([990.0, 1090.0, 750.0])
+
+
+def test_object_without_delays_falls_back_to_extrapolation():
+    from layup.orbitfit import _append_transmitter_state
+
+    data = _tx_rows(["A", "B"], [1000.0, 1050.0], [10e6, np.nan], ["", ""])
+    out = _append_transmitter_state(data, _EpochObservatory(), id_column="provID")
+    assert out["txx"][0] == pytest.approx(990.0)
+    assert np.isnan(out["txx"][1])
+
+
+@pytest.mark.parametrize("blank", [np.nan, "nan", "", None])
+def test_blank_transmitter_code_uses_the_receiver(blank):
+    from layup.orbitfit import _transmitter_code
+
+    assert _transmitter_code(blank) == ""
+    assert _transmitter_code(" -14 ") == "-14"
+
+
+def test_transmitter_code_read_as_a_float_is_written_as_an_integer():
+    from layup.orbitfit import _transmitter_code
+
+    assert _transmitter_code(-14.0) == "-14"
+    assert _transmitter_code(np.float64(253.0)) == "253"
+
+
+def test_csv_reader_keeps_radar_station_codes_as_text(tmp_path):
+    """Blank trx on optical rows must not turn the column into floats."""
+    from layup.utilities.file_io.CSVReader import CSVDataReader
+
+    path = tmp_path / "mixed.csv"
+    path.write_text(
+        "provID,obsTime,stn,trx,rcv,delay\n"
+        "A,2020-01-01T00:00:00Z,005,,,\n"
+        "A,2020-01-02T00:00:00Z,253,-14,253,1.0e7\n"
+        "A,2020-01-03T00:00:00Z,253,005,253,1.0e7\n"
+    )
+    rows = CSVDataReader(str(path), primary_id_column_name="provID").read_rows()
+    from layup.orbitfit import _transmitter_code
+
+    assert [_transmitter_code(t) for t in rows["trx"]] == ["", "-14", "005"]
+    assert str(rows["stn"][0]) == "005"
