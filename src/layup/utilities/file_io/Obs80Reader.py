@@ -158,7 +158,9 @@ def mpctime_to_isotime(mpc_time):
         hrs -= 24
         day += 1  # Could mess up the number of days in the month
 
-    format_string = "%4s-%2s-%02dT%02d:%02d:%02." + str(4) + "f"
+    # %07.4f keeps the leading zero on the seconds (08.6400, not 8.6400), so the
+    # ISO strings sort in time order.
+    format_string = "%4s-%2s-%02dT%02d:%02d:%07.4f"
     return format_string % (yr, mn, day, hrs, mins, secs)
 
 

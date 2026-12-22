@@ -391,7 +391,7 @@ def atan2_checkzero(x, y):
     atan2(0, 0) (e.g. a node or argument of latitude that is exactly degenerate).
     """
     return jax.lax.cond(
-        jnp.logical_and(x != 0.0, y != 0), lambda x, y: jnp.arctan2(x, y), lambda x, y: 0.0, x, y
+        jnp.logical_or(x != 0.0, y != 0.0), lambda x, y: jnp.arctan2(x, y), lambda x, y: 0.0, x, y
     )
 
 
@@ -525,7 +525,12 @@ def universal_cometary(mu, x, y, z, vx, vy, vz, epochMJD_TDB):
 
     # u is the argument of latitude
     rcosu = pos[0] * cosnode + pos[1] * sinnode
-    rsinu = (pos[1] * cosnode - pos[0] * sinnode) / jnp.cos(incl)  # should check zero
+    # r sin(u) = cos(i) (y cos(node) - x sin(node)) + sin(i) z, with
+    # h cos(i) = h_z and h sin(i) = h_x sin(node) - h_y cos(node). This form has no
+    # division by cos(i), so it holds for polar orbits (i = 90 deg) as well.
+    rsinu = (
+        h_vec[2] * (pos[1] * cosnode - pos[0] * sinnode) + pos[2] * (h_vec[0] * sinnode - h_vec[1] * cosnode)
+    ) / h
 
     u = atan2_checkzero(rsinu, rcosu)
 

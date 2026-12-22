@@ -416,3 +416,14 @@ def test_deleted_two_line_record_is_counted_once(tmp_path):
 
     assert len(reader.read_rows()) == 2
     assert reader.skipped_record_counts == {"deleted_observation": 1}
+
+
+def test_mpctime_to_isotime_pads_seconds():
+    """Seconds below 10 keep their leading zero, so the ISO strings sort in time order."""
+    from layup.utilities.file_io.Obs80Reader import mpctime_to_isotime
+
+    early = mpctime_to_isotime("2024 01 15.000100")
+    later = mpctime_to_isotime("2024 01 15.000200")
+    assert early == "2024-01-15T00:00:08.6400"
+    assert later == "2024-01-15T00:00:17.2800"
+    assert sorted([later, early]) == [early, later]

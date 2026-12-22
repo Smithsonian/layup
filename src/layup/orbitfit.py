@@ -598,7 +598,7 @@ def _radar_observation(objID, d, epoch_jd, column_names):
     )
 
 
-def _append_transmitter_state(data, observatory):
+def _append_transmitter_state(data, observatory, id_column=None):
     """Append the transmitting antenna's state at the transmit epoch (issue #528).
 
     Columns ``txx, txy, txz, txvx, txvy, txvz``. The radar up leg uses these
@@ -619,6 +619,11 @@ def _append_transmitter_state(data, observatory):
     dataset carrying ADES radar columns needs no renaming; ``stnTx`` is accepted
     as an alias. Without either, the receiving station is used, which is the
     monostatic case and leaves behaviour unchanged.
+
+    The interpolation runs within each object when ``id_column`` is given, so
+    one object's delays never set another's transmit epoch. An object with no
+    delay rows of its own gets NaN transmitter columns, so its rows fall back to
+    extrapolating, as they would if it were fitted alone.
     """
     names = data.dtype.names
     tx_col = "trx" if "trx" in names else ("stnTx" if "stnTx" in names else None)
@@ -627,12 +632,26 @@ def _append_transmitter_state(data, observatory):
     has_delay = np.isfinite(data["delay"])
     if not has_delay.any():
         return data
-    order = np.argsort(data["et"][has_delay])
-    tau_s = np.interp(data["et"], data["et"][has_delay][order], (data["delay"][has_delay] * 1e-6)[order])
+    if id_column is not None and id_column in names:
+        groups = [np.nonzero(data[id_column] == oid)[0] for oid in np.unique(data[id_column])]
+    else:
+        groups = [np.arange(len(data))]
+    tau_s = np.full(len(data), np.nan)
+    for rows in groups:
+        rows_delay = rows[has_delay[rows]]
+        if len(rows_delay) == 0:
+            continue
+        order = np.argsort(data["et"][rows_delay])
+        tau_s[rows] = np.interp(
+            data["et"][rows], data["et"][rows_delay][order], (data["delay"][rows_delay] * 1e-6)[order]
+        )
     shifted = data.copy()
-    shifted["stn"] = np.array([str(t).strip() or str(v) for t, v in zip(data[tx_col], data["stn"])])
-    shifted["et"] = data["et"] - tau_s
+    shifted["stn"] = np.array([_transmitter_code(t) or str(v) for t, v in zip(data[tx_col], data["stn"])])
+    no_tau = ~np.isfinite(tau_s)
+    shifted["et"] = np.where(no_tau, data["et"], data["et"] - tau_s)
     pv = np.atleast_1d(observatory.obscodes_to_barycentric(shifted))
+    for c in ("x", "y", "z", "vx", "vy", "vz"):
+        pv[c] = np.where(no_tau, np.nan, pv[c])
     return rfn.append_fields(
         data,
         ["txx", "txy", "txz", "txvx", "txvy", "txvz"],
@@ -640,6 +659,20 @@ def _append_transmitter_state(data, observatory):
         usemask=False,
         asrecarray=True,
     )
+
+
+def _transmitter_code(value):
+    """The transmitter station code in ``value``, or "" when it is blank or missing.
+
+    An all-blank ``trx`` column can be read as floats, so NaN counts as missing,
+    as does the string "nan".
+    """
+    if value is None:
+        return ""
+    if isinstance(value, (float, np.floating)) and np.isnan(value):
+        return ""
+    code = str(value).strip()
+    return "" if code.lower() == "nan" else code
 
 
 def _append_observer_acceleration(data, observatory, dt_sec=2.0):
@@ -680,7 +713,22 @@ def _is_occultation(data):
     -------
     bool
         True if the data point is an occultation measurement, False otherwise."""
-    return data["ra"] is None or data["dec"] is None
+    names = data.dtype.names
+    if not all(c in names for c in ("raStar", "decStar", "deltaRA", "deltaDec")):
+        return False
+    if not (_is_finite_value(data["raStar"]) and _is_finite_value(data["decStar"])):
+        return False
+    return not (_is_finite_value(data["ra"]) and _is_finite_value(data["dec"]))
+
+
+def _is_finite_value(value):
+    """True if ``value`` is a finite number. None, NaN, and blank strings are not."""
+    if value is None:
+        return False
+    try:
+        return bool(np.isfinite(float(value)))
+    except (TypeError, ValueError):
+        return False
 
 
 def _use_star_astrometry(data):
@@ -705,7 +753,7 @@ def _use_star_astrometry(data):
     data : numpy structured array
         The object data with the ra and dec values replaced by the star's astrometry.
     """
-    data["ra"] = data["raStar"] + (data["deltRA"] / 3600) / np.cos(data["decStar"] * np.pi / 180.0)
+    data["ra"] = data["raStar"] + (data["deltaRA"] / 3600) / np.cos(data["decStar"] * np.pi / 180.0)
     data["dec"] = data["decStar"] + (data["deltaDec"] / 3600)
     return data
 
@@ -2067,7 +2115,7 @@ def orbitfit(
     # columns are present so optical/streak fits are unaffected.
     if any(col in data.dtype.names for col in ("delay", "doppler")):
         data = _append_observer_acceleration(data, layup_observatory)
-        data = _append_transmitter_state(data, layup_observatory)
+        data = _append_transmitter_state(data, layup_observatory, id_column=primary_id_column_name)
 
     bias_dict = None
     if debias:

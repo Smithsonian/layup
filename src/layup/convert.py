@@ -298,7 +298,10 @@ def _bcart_eq_to_elements(mu, coords, vels, epoch_mjd, cometary):
     a = q / (1 - e)
     trueanom = np.arctan2(esin, ecos)
     cn, sn = np.cos(node), np.sin(node)
-    arglat = np.arctan2((y * cn - x * sn) / np.cos(incl), x * cn + y * sn)
+    # r sin(u) without dividing by cos(i), so polar orbits are handled (see
+    # universal_cometary).
+    rsinu = (hz * (y * cn - x * sn) + z * (hx * sn - hy * cn)) / h
+    arglat = np.arctan2(rsinu, x * cn + y * sn)
     argperi = arglat - trueanom
     with np.errstate(invalid="ignore"):  # sqrt(1 - e) is NaN for the e >= 1 rows, fixed below
         eccanom = 2 * np.arctan2(np.sqrt(1 - e) * np.sin(trueanom / 2), np.sqrt(1 + e) * np.cos(trueanom / 2))
